@@ -2,6 +2,11 @@
 
 set -e
 
+# 信任容器内 UNM 本地代理 CA，确保 ncm-api 访问被 /etc/hosts 指向的网易云域名时无需关闭全局 TLS 校验
+if [ -f /opt/unm-server/ca.crt ]; then
+  export NODE_EXTRA_CA_CERTS=/opt/unm-server/ca.crt
+fi
+
 # UNM 自动重启包装：仅对 UNM 进程关闭上游证书校验，崩溃后最多重启 5 次
 start_unm() {
   local count=0
