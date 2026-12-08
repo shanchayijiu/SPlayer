@@ -17,7 +17,7 @@
     >
       <template #action-buttons>
         <n-button
-          v-if="isUserPlaylist"
+          v-if="isUserPlaylist || isLikePlaylist"
           :focusable="false"
           strong
           secondary
@@ -30,7 +30,44 @@
           编辑歌单
         </n-button>
         <n-button
-          v-else
+          v-if="(isUserPlaylist || isLikePlaylist) && !isLocalPlaylist && paidSongCount > 0"
+          :focusable="false"
+          strong
+          secondary
+          round
+          type="warning"
+          :loading="detectingPaid"
+          :disabled="uploadingPaid"
+          @click="!uploadingPaid && detectAndUploadPaidSongs()"
+        >
+          <template #icon>
+            <SvgIcon name="Cloud" />
+          </template>
+          {{
+            uploadingPaid ? `上传中... (${paidSongCount})` : `付费歌曲 (${paidSongCount}) → 云盘`
+          }}
+        </n-button>
+        <n-button
+          v-if="
+            (isUserPlaylist || isLikePlaylist) &&
+            !isLocalPlaylist &&
+            paidSongCount === 0 &&
+            !uploadingPaid
+          "
+          :focusable="false"
+          strong
+          secondary
+          round
+          :loading="detectingPaid"
+          @click="() => detectPaidSongs()"
+        >
+          <template #icon>
+            <SvgIcon name="Search" />
+          </template>
+          检测付费歌曲
+        </n-button>
+        <n-button
+          v-if="!(isUserPlaylist || isLikePlaylist)"
           :focusable="false"
           strong
           secondary
@@ -42,6 +79,25 @@
           </template>
           {{ isLikePlaylist ? "取消收藏" : "收藏歌单" }}
         </n-button>
+        <n-tooltip v-if="(isUserPlaylist || isLikePlaylist) && !isLocalPlaylist">
+          <template #trigger>
+            <n-button
+              quaternary
+              circle
+              :type="serverAutoDetectEnabled ? 'primary' : 'default'"
+              :loading="togglingAutoDetect"
+              @click="toggleServerAutoDetect"
+              style="margin-left: 2px"
+            >
+              <template #icon>
+                <SvgIcon :name="serverAutoDetectEnabled ? 'AutoFix' : 'Cloud'" />
+              </template>
+            </n-button>
+          </template>
+          服务端自动检测：{{
+            serverAutoDetectEnabled ? "已开启 — 后台自动检测新增付费歌曲" : "开启后服务端自动检测"
+          }}
+        </n-tooltip>
       </template>
     </ListDetail>
     <!-- 歌曲列表 -->
@@ -92,6 +148,8 @@ import {
 } from "@/api/playlist";
 import { formatCoverList, formatSongsList } from "@/utils/format";
 import { renderIcon, copyData, getShareUrl } from "@/utils/helper";
+import { getCookie } from "@/utils/cookie";
+import { autoDetectFetch } from "@/utils/autoDetectApi";
 import { isLogin, toLikePlaylist, updateUserLikePlaylist } from "@/utils/auth";
 import { useDataStore, useLocalStore, useStatusStore } from "@/stores";
 import { openBatchList, openUpdatePlaylist } from "@/utils/modal";
@@ -100,6 +158,8 @@ import { useListSearch } from "@/composables/List/useListSearch";
 import { useListScroll } from "@/composables/List/useListScroll";
 import { useListActions } from "@/composables/List/useListActions";
 import { useListDataCache, type ListCacheData } from "@/composables/List/useListDataCache";
+import { useSongMenu } from "@/composables/useSongMenu";
+import { useSongManager } from "@/core/player/SongManager";
 
 const router = useRouter();
 const dataStore = useDataStore();
@@ -121,6 +181,81 @@ const { searchValue, searchData, displayData, clearSearch, performSearch } =
 const { listScrolling, handleListScroll, resetScroll } = useListScroll();
 const { playAllSongs: playAllSongsAction } = useListActions();
 const { saveCache, loadCache, checkNeedsUpdate } = useListDataCache();
+const { batchImportSongsToCloud } = useSongMenu();
+
+// 付费歌曲检测
+const detectingPaid = ref(false);
+const uploadingPaid = ref(false);
+const paidSongCount = ref(0);
+const paidSongs = ref<SongType[]>([]);
+const paidDetectUserId = ref<number | null>(null);
+
+// 服务端自动检测
+const serverAutoDetectEnabled = ref(false);
+const togglingAutoDetect = ref(false);
+
+const checkServerAutoDetect = async () => {
+  try {
+    const configRes = await autoDetectFetch("/config");
+    if (!configRes.ok) {
+      serverAutoDetectEnabled.value = false;
+      return;
+    }
+    const config = await configRes.json();
+    if (config.code === 200) {
+      serverAutoDetectEnabled.value =
+        config.data.enabled && config.data.playlists?.includes(playlistId.value);
+    }
+  } catch {
+    serverAutoDetectEnabled.value = false;
+  }
+};
+
+const toggleServerAutoDetect = async () => {
+  togglingAutoDetect.value = true;
+  try {
+    // 读取当前配置
+    const configRes = await autoDetectFetch("/config");
+    if (configRes.status === 401) {
+      window.$message.warning("请先在设置页填写服务端自动检测 API Key");
+      return;
+    }
+    const configData = await configRes.json();
+    if (configData.code !== 200) return;
+
+    const playlists = configData.data.playlists || [];
+    const hasPlaylist = playlists.includes(playlistId.value);
+    const newPlaylists = hasPlaylist
+      ? playlists.filter((id) => id !== playlistId.value)
+      : [...playlists, playlistId.value];
+
+    const payload: Record<string, unknown> = {
+      enabled: true,
+      playlists: newPlaylists,
+    };
+    const musicU = getCookie("MUSIC_U");
+    if (musicU) {
+      payload.cookie = `MUSIC_U=${musicU}; __csrf=${getCookie("__csrf") || ""}; NMTID=${getCookie("NMTID") || ""}; os=pc;`;
+    }
+
+    // 保存配置
+    const saveRes = await autoDetectFetch("/config", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const saveData = await saveRes.json();
+    if (saveData.code === 200) {
+      serverAutoDetectEnabled.value = !hasPlaylist;
+      window.$message.success(hasPlaylist ? "已关闭该歌单自动检测" : "已开启该歌单自动检测");
+    } else {
+      window.$message.error(saveData.message || "保存失败");
+    }
+  } catch {
+    window.$message.error("操作失败，请检查服务");
+  } finally {
+    togglingAutoDetect.value = false;
+  }
+};
 
 // 歌单 ID
 const oldPlaylistId = ref<number>(0);
@@ -146,7 +281,10 @@ const isLocalPlaylist = computed(() => {
 // 是否为用户歌单
 const isUserPlaylist = computed(() => {
   if (isLocalPlaylist.value) return true;
-  return detailData.value?.creator?.id === dataStore.userData?.userId;
+  // 自建歌单 或 "我喜欢"歌单
+  if (detailData.value?.creator?.id === dataStore.userData?.userId) return true;
+  if (isLikePlaylist.value) return true;
+  return false;
 });
 
 // 是否处于收藏歌单
@@ -297,6 +435,10 @@ const getPlaylistDetail = async (
 // 重置歌单数据
 const resetPlaylistData = (getList: boolean) => {
   setDetailData(null);
+  paidSongCount.value = 0;
+  paidSongs.value = [];
+  uploadingPaid.value = false;
+  paidDetectUserId.value = null;
   if (getList) {
     setListData([]);
     resetScroll();
@@ -578,6 +720,88 @@ const updatePlaylist = () => {
   );
 };
 
+// 检测付费歌曲
+const detectPaidSongs = async (autoUpload = false) => {
+  if (!listData.value.length) {
+    window.$message.info("歌单暂无歌曲");
+    return;
+  }
+  detectingPaid.value = true;
+  try {
+    const songManager = useSongManager();
+    const paid: SongType[] = [];
+    for (const song of listData.value) {
+      if (!song.id || song.path || song.pc) continue;
+      try {
+        const { url, isTrial } = await songManager.getOnlineUrl(song.id, !!song.pc);
+        // 无法免费播放 = 付费歌曲
+        if (!url || isTrial) {
+          paid.push(song);
+        }
+      } catch {
+        // 获取失败也视为付费
+        paid.push(song);
+      }
+    }
+    paidSongs.value = paid;
+    paidSongCount.value = paid.length;
+    // 记录检测时的用户 ID，防止切号后上传到错误账号
+    paidDetectUserId.value = dataStore.userData?.userId ?? null;
+    if (paid.length === 0) {
+      window.$message.success("太好了，歌单中没有付费歌曲");
+    } else {
+      window.$message.info(`检测到 ${paid.length} 首付费歌曲`);
+      if (autoUpload) {
+        await autoUploadPaidSongs(paid);
+      }
+    }
+  } finally {
+    detectingPaid.value = false;
+  }
+};
+
+// 批量上传付费歌曲（禁止对非幂等 POST 盲目自动重试，防止云盘重复落盘）
+const autoUploadPaidSongs = async (songs: SongType[]) => {
+  uploadingPaid.value = true;
+  try {
+    const failed = await batchImportSongsToCloud(songs);
+    if (failed.length > 0) {
+      paidSongs.value = failed;
+      paidSongCount.value = failed.length;
+      window.$message.warning(`${failed.length} 首歌曲未完成上传，请先核对云盘后再决定是否重试`);
+    } else {
+      paidSongs.value = [];
+      paidSongCount.value = 0;
+    }
+  } finally {
+    uploadingPaid.value = false;
+  }
+};
+
+// 手动检测并上传付费歌曲到云盘
+const detectAndUploadPaidSongs = () => {
+  if (paidSongs.value.length === 0) {
+    window.$message.info("没有需要上传的付费歌曲");
+    return;
+  }
+  // 检查是否切换了账号
+  const currentUserId = dataStore.userData?.userId;
+  if (paidDetectUserId.value && currentUserId && paidDetectUserId.value !== currentUserId) {
+    window.$message.warning("账号已切换，请重新检测付费歌曲");
+    paidSongs.value = [];
+    paidSongCount.value = 0;
+    paidDetectUserId.value = null;
+    return;
+  }
+  window.$dialog.warning({
+    title: "上传付费歌曲到云盘",
+    content: `检测到 ${paidSongs.value.length} 首付费歌曲，是否全部上传到云盘？`,
+    positiveText: "全部上传",
+    negativeText: "取消",
+    onPositiveClick: () => autoUploadPaidSongs(paidSongs.value),
+  });
+};
+
 // 公开隐私歌单
 const openPrivacy = async () => {
   if (detailData.value?.privacy !== 10) return;
@@ -617,5 +841,8 @@ onActivated(() => {
 
 onDeactivated(() => loadingMsgShow(false));
 onUnmounted(() => loadingMsgShow(false));
-onMounted(() => getPlaylistDetail(playlistId.value));
+onMounted(() => {
+  getPlaylistDetail(playlistId.value);
+  checkServerAutoDetect();
+});
 </script>

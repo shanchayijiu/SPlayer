@@ -85,9 +85,10 @@ const login = async () => {
       "cookie",
     );
     emit("close");
-  } catch (error) {
+  } catch {
     window.$message.error("登录失败，请重试");
-    console.error("Cookie 登录出错：", error);
+    // Cookie 登录异常可能携带账号凭据，不记录原始错误对象
+    console.error("Cookie 登录失败，请重新检查登录信息");
   }
 };
 

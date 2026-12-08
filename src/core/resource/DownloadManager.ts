@@ -51,7 +51,6 @@ interface DownloadStrategy {
  */
 class SongDownloadStrategy implements DownloadStrategy {
   private settingStore = useSettingStore();
-  private dataStore = useDataStore();
 
   // prepare 阶段准备的状态
   private _downloadUrl = "";
@@ -66,6 +65,10 @@ class SongDownloadStrategy implements DownloadStrategy {
     public readonly song: SongType,
     private quality: SongLevelType,
   ) {}
+
+  public async resolveDownloadSource(): Promise<{ url: string; type: string }> {
+    return await this.resolveUrl();
+  }
 
   get id() {
     return this.song.id;
@@ -277,11 +280,8 @@ class SongDownloadStrategy implements DownloadStrategy {
     }
 
     // 尝试使用解锁链接
-    const isVipUser = this.dataStore.userData?.vipType > 0;
-    const isRestricted = this.song.free === 1 || this.song.free === 4 || this.song.free === 8;
-    const canUseUnlock = !isRestricted || isVipUser;
-
-    if (this.settingStore.useUnlockForDownload && canUseUnlock) {
+    // 非 VIP 用户也需要解锁来获取 VIP 歌曲的完整下载链接
+    if (this.settingStore.useUnlockForDownload) {
       try {
         const servers = this.settingStore.songUnlockServer
           .filter((s) => s.enabled)
@@ -324,13 +324,29 @@ class SongDownloadStrategy implements DownloadStrategy {
     }
 
     // 标准下载流程
-    const result = await songDownloadUrl(this.song.id, this.quality);
-    if (result.code !== 200 || !result?.data?.url) {
-      throw new Error(result.message || "获取下载链接失败");
+    try {
+      const result = await songDownloadUrl(this.song.id, this.quality);
+      if (result.code === 200 && result?.data?.url) {
+        return {
+          url: result.data.url,
+          type: result.data.type?.toLowerCase() || "mp3",
+        };
+      }
+    } catch (e) {
+      console.error("Error fetching download url:", e);
+    }
+
+    const playbackResult = await songUrl(this.song.id, levelName as Parameters<typeof songUrl>[1]);
+    if (playbackResult.code !== 200 || !playbackResult?.data?.[0]?.url) {
+      throw new Error(playbackResult.message || "获取下载链接失败");
     }
     return {
-      url: result.data.url,
-      type: result.data.type?.toLowerCase() || "mp3",
+      url: playbackResult.data[0].url,
+      type: (
+        playbackResult.data[0].type ||
+        playbackResult.data[0].encodeType ||
+        "mp3"
+      ).toLowerCase(),
     };
   }
   /**
@@ -446,6 +462,12 @@ class DownloadManager {
       console.error("Failed to get downloaded songs:", error);
       return [];
     }
+  }
+
+  public async resolveSongDownloadSource(song: SongType, quality?: SongLevelType) {
+    const settingStore = useSettingStore();
+    const strategy = new SongDownloadStrategy(song, quality || settingStore.downloadSongLevel);
+    return strategy.resolveDownloadSource();
   }
   /**
    * 添加下载任务

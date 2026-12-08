@@ -31,6 +31,14 @@ target
 *.sw?
 .env.development
 .env.production
+# 本地云盘调试脚本与运行数据（含登录凭证），严禁提交
+check-cloud.js
+data/
+*.tsbuildinfo
+.buildjob.xml
+.find_real_mp3.ps1
+.upload_test.ps1
+.test_upload.mp3
 
 # Docs
 docs/.vitepress/cache

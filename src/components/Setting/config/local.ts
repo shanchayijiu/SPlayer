@@ -7,6 +7,7 @@ import { openLocalMusicDirectoryModal } from "@/utils/modal";
 import { pick } from "lodash-es";
 import LocalLyricDirectories from "../components/LocalLyricDirectories.vue";
 import CacheSizeLimit from "../components/CacheSizeLimit.vue";
+import ServerAutoDetect from "../components/ServerAutoDetect.vue";
 
 export const useLocalSettings = (): SettingConfig => {
   const statusStore = useStatusStore();
@@ -515,6 +516,20 @@ export const useLocalSettings = (): SettingConfig => {
               get: () => settingStore.saveMetaFile,
               set: (v) => (settingStore.saveMetaFile = v),
             }),
+          },
+        ],
+      },
+      // 服务端自动检测付费歌曲
+      {
+        title: "服务端自动检测",
+        show: computed(() => !!settingStore.useOnlineService),
+        items: [
+          {
+            key: "serverAutoDetect",
+            label: "自动检测付费歌曲并上传云盘",
+            type: "custom" as const,
+            noWrapper: true,
+            component: ServerAutoDetect,
           },
         ],
       },

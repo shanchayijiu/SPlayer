@@ -22,7 +22,7 @@ const crypto = require("crypto");
 const CONFIG_PATH = process.env.AUTO_DETECT_CONFIG || "/data/auto-detect.json";
 const NETEASE_API = process.env.NETEASE_API || "http://127.0.0.1:3000";
 const UNBLOCK_API = process.env.UNBLOCK_API || "http://127.0.0.1:3001";
-const DEFAULT_INTERVAL = 60000; // 1分钟（测试用）
+const DEFAULT_INTERVAL = 30 * 60 * 1000; // 默认 30 分钟检测一次
 const MAX_REDIRECTS = 10;
 const MAX_RETRIES = 3;
 
@@ -132,9 +132,19 @@ function writeConfig(config) {
 }
 
 /**
- * 确保 API Key 存在（首次启动生成）
+ * 确保 API Key 存在（优先读取环境变量 AUTO_DETECT_API_KEY，否则首次启动生成）
  */
 function ensureApiKey(config) {
+  const envKey = String(process.env.AUTO_DETECT_API_KEY || "").trim();
+  if (envKey) {
+    apiKey = envKey;
+    if (config.apiKey !== envKey) {
+      config.apiKey = envKey;
+      writeConfig(config);
+    }
+    log("已加载环境变量 AUTO_DETECT_API_KEY");
+    return;
+  }
   if (config.apiKey) {
     apiKey = config.apiKey;
     return;
@@ -142,14 +152,25 @@ function ensureApiKey(config) {
   apiKey = crypto.randomBytes(24).toString("hex");
   config.apiKey = apiKey;
   writeConfig(config);
-  log(`已生成 API Key`);
+  log(`已首次生成 API Key，请查看 ${CONFIG_PATH} 或设置环境变量 AUTO_DETECT_API_KEY`);
 }
 
 /**
- * 验证请求的 API Key（常量时间比较）
+ * 验证请求的 API Key（常量时间比较，兼容 X-API-Key 与 Bearer Token）
  */
 function authenticate(req) {
-  return true; // 认证已禁用
+  if (!apiKey) return false;
+  const headerKey = String(req.headers["x-api-key"] || "").trim();
+  const authHeader = String(req.headers.authorization || "").trim();
+  const bearerKey = authHeader.toLowerCase().startsWith("bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const candidate = headerKey || bearerKey;
+  if (!candidate) return false;
+  const expectedBuf = Buffer.from(apiKey, "utf-8");
+  const candidateBuf = Buffer.from(candidate, "utf-8");
+  if (expectedBuf.length !== candidateBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
 }
 
 /**
@@ -164,116 +185,228 @@ function jsonResponse(res, status, data) {
 }
 
 /**
- * 调用 Netease API（带重试）
+ * 调用 Netease API（非幂等写请求须传 maxRetries=1）
  */
-async function callNeteaseApi(apiPath, params = {}, cookie = "") {
-  return withRetry(async () => {
-    return new Promise((resolve, reject) => {
-      const allParams = { ...params };
-      if (cookie) allParams.cookie = cookie;
-      const postData = new URLSearchParams(allParams).toString();
-      const url = new URL(apiPath, NETEASE_API);
-      const options = {
-        hostname: url.hostname,
-        port: url.port,
-        path: url.pathname + url.search,
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "Content-Length": Buffer.byteLength(postData),
-        },
-      };
+async function callNeteaseApi(apiPath, params = {}, cookie = "", maxRetries = MAX_RETRIES) {
+  return withRetry(
+    async () => {
+      return new Promise((resolve, reject) => {
+        const allParams = { ...params };
+        if (cookie) allParams.cookie = cookie;
+        const postData = new URLSearchParams(allParams).toString();
+        const url = new URL(apiPath, NETEASE_API);
+        const options = {
+          hostname: url.hostname,
+          port: url.port,
+          path: url.pathname + url.search,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Content-Length": Buffer.byteLength(postData),
+          },
+        };
 
-      const req = http.request(options, (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            return reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
-          }
-          try {
-            resolve(JSON.parse(data));
-          } catch {
-            reject(new Error(`响应非 JSON (${res.statusCode}): ${data.slice(0, 200)}`));
-          }
+        const req = http.request(options, (res) => {
+          let data = "";
+          res.on("data", (chunk) => (data += chunk));
+          res.on("end", () => {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              return reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
+            }
+            try {
+              resolve(JSON.parse(data));
+            } catch {
+              reject(new Error(`响应非 JSON (${res.statusCode}): ${data.slice(0, 200)}`));
+            }
+          });
         });
-      });
 
-      req.on("error", reject);
-      req.setTimeout(30000, () => {
-        req.destroy();
-        reject(new Error("Netease API timeout"));
+        req.on("error", reject);
+        req.setTimeout(30000, () => {
+          req.destroy();
+          reject(new Error("Netease API timeout"));
+        });
+        req.write(postData);
+        req.end();
       });
-      req.write(postData);
-      req.end();
-    });
-  }, `NeteaseAPI ${apiPath}`);
+    },
+    `NeteaseAPI ${apiPath}`,
+    maxRetries,
+  );
 }
 
 /**
- * 调用 UnblockAPI（GET 请求，带重试）
+ * 调用 UnblockAPI（支持外部取消信号，首胜后断开其余候选请求）
  */
-async function callUnblockApi(apiPath) {
-  return withRetry(async () => {
-    return new Promise((resolve, reject) => {
-      const url = new URL(apiPath, UNBLOCK_API);
-      const options = {
-        hostname: url.hostname,
-        port: url.port,
-        path: url.pathname + url.search,
-        method: "GET",
-      };
+async function callUnblockApi(apiPath, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error("aborted"));
+    const url = new URL(apiPath, UNBLOCK_API);
+    const options = {
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname + url.search,
+      method: "GET",
+    };
 
-      const req = http.request(options, (res) => {
-        let data = "";
-        res.on("data", (chunk) => (data += chunk));
-        res.on("end", () => {
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            return reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
-          }
-          try {
-            resolve(JSON.parse(data));
-          } catch {
-            reject(new Error(`响应非 JSON (${res.statusCode}): ${data.slice(0, 200)}`));
-          }
-        });
+    const req = http.request(options, (res) => {
+      let data = "";
+      res.on("data", (chunk) => (data += chunk));
+      res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          return reject(new Error(`HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
+        }
+        try {
+          resolve(JSON.parse(data));
+        } catch {
+          reject(new Error(`响应非 JSON (${res.statusCode}): ${data.slice(0, 200)}`));
+        }
       });
-
-      req.on("error", reject);
-      req.setTimeout(15000, () => {
-        req.destroy();
-        reject(new Error("UnblockAPI timeout"));
-      });
-      req.end();
     });
-  }, `UnblockAPI ${apiPath}`);
+
+    const onAbort = () => {
+      req.destroy(new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("close", () => signal?.removeEventListener("abort", onAbort));
+    req.on("error", reject);
+    req.setTimeout(90000, () => {
+      req.destroy();
+      reject(new Error("UnblockAPI timeout"));
+    });
+    req.end();
+  });
+}
+
+/** 浏览器 UA：酷狗 sharefs 等直链无 UA 会返回 HTML 403 */
+const DOWNLOAD_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  Accept: "*/*",
+  "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+};
+
+function buildDownloadHeaders(fileUrl) {
+  const headers = { ...DOWNLOAD_HEADERS };
+  try {
+    const host = new URL(fileUrl).hostname || "";
+    if (host.includes("kugou")) headers.Referer = "https://www.kugou.com/";
+    else if (host.includes("kuwo")) headers.Referer = "https://www.kuwo.cn/";
+    else if (host.includes("qq.com") || host.includes("tencent"))
+      headers.Referer = "https://y.qq.com/";
+    else if (host.includes("migu")) headers.Referer = "https://music.migu.cn/";
+    else if (host.includes("126.net") || host.includes("163.com"))
+      headers.Referer = "https://music.163.com/";
+  } catch {
+    /* ignore */
+  }
+  return headers;
+}
+
+/** 校验是否为真实音频文件（拒绝 HTML 403 页 / JSON 错误） */
+function isAudioBuffer(buf) {
+  if (!buf || buf.length < 12) return false;
+  // HTML / XML
+  const head = buf.slice(0, 64).toString("utf8").trimStart().toLowerCase();
+  if (
+    head.startsWith("<!doctype") ||
+    head.startsWith("<html") ||
+    head.startsWith("<?xml") ||
+    head.startsWith("{") ||
+    head.startsWith("[")
+  ) {
+    return false;
+  }
+  // ID3 / MP3 frame / FLAC / OGG / RIFF(WAV) / ftyp(M4A)
+  if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return true; // ID3
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true; // MPEG frame
+  if (buf.slice(0, 4).toString("ascii") === "fLaC") return true;
+  if (buf.slice(0, 4).toString("ascii") === "OggS") return true;
+  if (buf.slice(0, 4).toString("ascii") === "RIFF") return true;
+  if (buf.slice(4, 8).toString("ascii") === "ftyp") return true;
+  return false;
 }
 
 /**
- * 下载文件到临时目录（带重定向深度限制）
+ * 下载文件到临时目录
+ * 与前端 Web 手动上传一致：优先经 UnblockAPI /stream 代理拉取（带 UA/Referer），
+ * 避免酷狗 sharefs 等直链无鉴权返回 HTML 403 导致云盘 409。
  */
-function downloadFile(url, destPath, redirectCount = 0) {
+function _downloadFile(url, destPath, redirectCount = 0) {
+  // 外链音频一律走 stream 代理（与前端播放/上传同源）
+  if (
+    redirectCount === 0 &&
+    /^https?:\/\//i.test(url) &&
+    !url.includes("/stream?") &&
+    !url.includes("127.0.0.1") &&
+    !url.includes("localhost")
+  ) {
+    const proxyUrl = `${UNBLOCK_API}/stream?url=${encodeURIComponent(url)}`;
+    return downloadFileDirect(proxyUrl, destPath, 0).catch((err) => {
+      log(`  stream 代理下载失败，回退直连: ${err.message}`);
+      return downloadFileDirect(url, destPath, 0);
+    });
+  }
+  return downloadFileDirect(url, destPath, redirectCount);
+}
+
+function downloadFileDirect(url, destPath, redirectCount = 0) {
   if (redirectCount > MAX_REDIRECTS) {
     return Promise.reject(new Error(`重定向次数超限 (${MAX_REDIRECTS})`));
   }
   return new Promise((resolve, reject) => {
     const proto = url.startsWith("https") ? https : http;
-    const req = proto.get(url, { timeout: 60000 }, (res) => {
+    const headers = buildDownloadHeaders(url);
+    const req = proto.get(url, { timeout: 120000, headers }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const redirectUrl = res.headers.location.startsWith("http")
           ? res.headers.location
           : new URL(res.headers.location, url).href;
-        return downloadFile(redirectUrl, destPath, redirectCount + 1).then(resolve).catch(reject);
+        return downloadFileDirect(redirectUrl, destPath, redirectCount + 1)
+          .then(resolve)
+          .catch(reject);
       }
-      if (res.statusCode !== 200) {
+      if (res.statusCode !== 200 && res.statusCode !== 206) {
+        // 读一点 body 方便排错
+        let errBody = "";
+        res.on("data", (c) => {
+          if (errBody.length < 200) errBody += c.toString();
+        });
+        res.on("end", () => {
+          reject(new Error(`HTTP ${res.statusCode}: ${errBody.slice(0, 120)}`));
+        });
+        return;
+      }
+      const ct = String(res.headers["content-type"] || "").toLowerCase();
+      if (
+        ct.includes("text/html") ||
+        ct.includes("application/json") ||
+        ct.includes("text/plain")
+      ) {
         res.resume();
-        return reject(new Error(`HTTP ${res.statusCode}`));
+        return reject(new Error(`非音频 Content-Type: ${ct || "empty"}`));
       }
       const file = fs.createWriteStream(destPath);
       res.pipe(file);
       file.on("finish", () => {
-        file.close(() => resolve(destPath));
+        file.close(() => {
+          try {
+            const fd = fs.openSync(destPath, "r");
+            const head = Buffer.alloc(64);
+            const n = fs.readSync(fd, head, 0, 64, 0);
+            fs.closeSync(fd);
+            if (!isAudioBuffer(head.slice(0, n))) {
+              try {
+                fs.unlinkSync(destPath);
+              } catch {}
+              return reject(new Error("下载内容不是音频（可能是防盗链 HTML）"));
+            }
+            resolve(destPath);
+          } catch (e) {
+            reject(e);
+          }
+        });
       });
       file.on("error", (err) => {
         fs.unlink(destPath, () => {});
@@ -297,167 +430,36 @@ function downloadFile(url, destPath, redirectCount = 0) {
 // ========== 核心逻辑 ==========
 
 /**
- * 检查单首歌曲是否为付费歌曲
+ * 检查单首歌曲是否为付费歌曲（自动检测筛选用，手动上传没有这一步）
  */
-async function isPaidSong(songId, cookie) {
+/**
+ * 与前端 batchImportSongsToCloud 一致：
+ * getOnlineUrl 有完整 URL 且非试听 → 可免费播放，不上传
+ * 返回 true = 应跳过上传
+ */
+async function canSkipAsFreePlayable(songId, cookie) {
   const result = await callNeteaseApi("/song/url/v1", { id: songId, level: "exhigh" }, cookie);
-  // cookie 失效检测
   if (result?.code === 301 || result?.code === 401 || result?.code === -2) {
     throw new Error("Cookie 已失效，请重新登录");
   }
-  if (!result?.data?.[0]) return false;
-  const songData = result.data[0];
-  // 试听片段 = 付费
-  if (songData.freeTrialInfo) return true;
-  // 无播放链接 + fee 字段判断
-  if (!songData.url) {
-    // fee: 0=免费, 1=VIP付费, 4=专辑付费, 8=付费购买
-    if (songData.fee === 1 || songData.fee === 4 || songData.fee === 8) return true;
-    return false;
-  }
+  const songData = result?.data?.[0];
+  if (!songData) return false;
+  // url 存在且无 freeTrialInfo = 完整可播
+  if (songData.url && !songData.freeTrialInfo) return true;
   return false;
 }
 
-/**
- * 通过 NeteaseCloudMusicApi unblock + UnblockAPI 获取歌曲播放 URL
- * 优先使用 NeteaseCloudMusicApi 的 unblock 功能（成功率更高）
- */
-/**
- * 下载文件头验证ID3标签是否匹配
- */
-function verifyFileMetadata(url, expectedName, expectedArtist) {
-  return new Promise((resolve) => {
-    const protocol = url.startsWith("https") ? https : http;
-    const req = protocol.get(url, { headers: { Range: "bytes=0-8192" }, timeout: 15000 }, (res) => {
-      // 跟随重定向
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        verifyFileMetadata(res.headers.location, expectedName, expectedArtist).then(resolve);
-        return;
-      }
-      let data = Buffer.alloc(0);
-      res.on("data", (c) => (data = Buffer.concat([data, c])));
-      res.on("end", () => {
-        try {
-          const str = data.toString("latin1");
-          // 解析ID3v2标签
-          if (str.substring(0, 3) === "ID3") {
-            const size = (data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9];
-            let pos = 10;
-            while (pos < size + 10 && pos < data.length - 10) {
-              const frameId = str.substring(pos, pos + 4);
-              if (frameId === "TIT2") {
-                const frameSize = (data[pos + 4] << 24) | (data[pos + 5] << 16) | (data[pos + 6] << 8) | data[pos + 7];
-                const encoding = data[pos + 10];
-                let title = "";
-                if (encoding === 0) {
-                  // latin1
-                  title = str.substring(pos + 11, pos + 11 + frameSize - 1).replace(/\0/g, "");
-                } else if (encoding === 1) {
-                  // UTF-16 with BOM
-                  const bom = data.slice(pos + 11, pos + 13).toString("hex");
-                  const titleData = data.slice(pos + 13, pos + 11 + frameSize - 1);
-                  if (bom === "fffe") {
-                    title = titleData.toString("utf16le");
-                  } else {
-                    title = titleData.toString("utf16be");
-                  }
-                } else if (encoding === 3) {
-                  // UTF-8
-                  title = data.slice(pos + 11, pos + 11 + frameSize - 1).toString("utf8");
-                }
-                const normTitle = normalizeStr(title);
-                const normExpected = normalizeStr(expectedName);
-                // ID3标题可能是"歌手-歌名"格式，提取歌名部分
-                const titleParts = title.split(/[-\-–—]/);
-                const titleSong = normalizeStr(titleParts[titleParts.length - 1] || title);
-                const titleArtist = normalizeStr(titleParts.slice(0, -1).join(" "));
-                // 歌名必须匹配
-                if (titleSong && normExpected && titleSong !== normExpected) {
-                  // 也检查完整标题是否包含歌名
-                  if (!normTitle.includes(normExpected)) {
-                    log(`  ID3标题不匹配: "${title}" != "${expectedName}"`);
-                    resolve(false);
-                    return;
-                  }
-                }
-                // 如果ID3有歌手信息，也验证
-                if (titleArtist && normArtist && !titleArtist.includes(normArtist) && !normArtist.includes(titleArtist)) {
-                  // 歌手不匹配，但歌名匹配，仍然允许
-                }
-                break;
-              }
-              pos += 10;
-            }
-          }
-          // 无法解析或匹配，认为通过
-          resolve(true);
-        } catch {
-          resolve(true);
-        }
-      });
-    });
-    req.on("error", () => resolve(true));
-    req.on("timeout", () => { req.destroy(); resolve(true); });
-  });
-}
-
-async function getUnlockUrl(songId, songName, artist, duration = 0) {
-  const normName = normalizeStr(songName);
-  const normArtist = normalizeStr(artist);
-  log(`  搜索解锁: "${songName}" - "${artist}" (norm: "${normName}", duration: ${duration}s)`);
-
-  // UnblockAPI 各音源
-  const sources = ["kugou", "kuwo", "bodian", "migu", "qq"];
-  const keyword = artist ? `${songName} - ${artist}` : songName;
-  for (const source of sources) {
-    try {
-      const params = new URLSearchParams({
-        songId: String(songId),
-        songName: songName || "",
-        artist: artist || "",
-        keyword: keyword,
-        duration: String(duration),
-      });
-      const url = `/${source}?${params.toString()}`;
-      const result = await callUnblockApi(url);
-      if (result?.url) {
-        log(`  解锁源 ${source} 获取URL: ${result.url.substring(0, 80)}...`);
-        // 下载文件头验证ID3标签
-        const verified = await verifyFileMetadata(result.url, songName, artist);
-        if (!verified) {
-          log(`  解锁源 ${source} ID3验证失败，跳过`);
-          continue;
-        }
-        log(`  解锁源 ${source} 成功 (已验证)`);
-        return result.url;
-      } else {
-        log(`  解锁源 ${source} 无URL返回`);
-      }
-    } catch (e) {
-      log(`  解锁源 ${source} 失败:`, e.message);
-    }
-  }
-  log(`  所有解锁源均失败: ${songName}`);
-  return null;
-}
-
-/**
- * 检查歌曲是否已在云盘中（按 songId 匹配）
- */
-/**
- * 标准化字符串：去空格、标点、转小写
- */
 function normalizeStr(s) {
   return String(s || "")
     .toLowerCase()
-    .replace(/[\s\-_.,;:!?'"()[\]{}《》【】·、，。！？；：''""（）　]/g, "")
-    .replace(/dj版|remix|cover|live|弹唱|伴奏|串烧|广场舞|车载版?|重混|翻唱|原唱|纯音乐|伴奏版|加长版|现场版|钢琴版|吉他版|铃声|lofi|acoustic|instrumental|karaoke|重制版?|翻录|demo|a\s*cappella|unplugged|交响|交响乐|管弦|钢琴曲|吉他曲|纯伴奏|伴奏带|铃声版|铃声剪|剪辑版|片段|高潮版|30秒|60秒/g, "")
+    .replace(/[\s\-_.,;:!?'"()[\]{}《》【】·、，。！？；：''""（）\u3000]/g, "")
+    .replace(
+      /dj版|remix|cover|live|弹唱|伴奏|串烧|广场舞|车载版?|重混|翻唱|原唱|纯音乐|伴奏版|加长版|现场版|钢琴版|吉他版|铃声|lofi|acoustic|instrumental|karaoke|重制版?|翻录|demo|a\s*cappella|unplugged|交响|交响乐|管弦|钢琴曲|吉他曲|纯伴奏|伴奏带|铃声版|铃声剪|剪辑版|片段|高潮版|30秒|60秒/g,
+      "",
+    )
     .trim();
 }
 
-/**
- * 计算两个字符串的相似度（Jaccard）
- */
 function similarity(a, b) {
   if (!a || !b) return 0;
   if (a === b) return 1;
@@ -468,127 +470,457 @@ function similarity(a, b) {
   return union.size === 0 ? 0 : intersection.size / union.size;
 }
 
-/**
- * 检查歌曲是否已在云盘（ID匹配 + 歌名/歌手模糊匹配）
- */
 async function isInCloud(songId, songName, artist, cookie) {
   const normName = normalizeStr(songName);
   const normArtist = normalizeStr(artist);
-
   try {
     let offset = 0;
     while (true) {
       const result = await callNeteaseApi("/user/cloud", { limit: 200, offset }, cookie);
-      if (result?.code !== 200 || !result?.data?.length) break;
-      for (const item of result.data) {
+      const list = result?.data || [];
+      if (!list.length) break;
+      for (const item of list) {
         const cloudId = String(item.simpleSong?.id || item.songId);
-        // 1. ID完全匹配
-        if (cloudId === String(songId)) {
-          return true;
-        }
-        // 2. 歌名+歌手模糊匹配
+        if (cloudId === String(songId)) return true;
         const cloudName = normalizeStr(item.simpleSong?.name);
         const cloudArtist = normalizeStr((item.simpleSong?.ar || []).map((a) => a.name).join(" "));
         const nameSim = similarity(normName, cloudName);
         const artistSim = similarity(normArtist, cloudArtist);
-        // 歌名相似度>0.8 且 歌手相似度>0.6 视为同一首歌
-        if (nameSim > 0.8 && artistSim > 0.6) {
-          return true;
-        }
+        if (nameSim >= 0.85 && artistSim >= 0.6) return true;
       }
-      if (result.data.length < 200) break;
+      if (list.length < 200) break;
       offset += 200;
     }
   } catch {}
   return false;
 }
 
-/**
- * 上传歌曲到网易云盘
- */
-async function uploadToCloud(songId, fileUrl, cookie, songName, artist) {
-  const tmpDir = "/tmp/auto-detect";
-  if (!fs.existsSync(tmpDir)) fs.mkdirSync(tmpDir, { recursive: true });
+// ========== 完整照搬前端右键「导入至云盘」useSongMenu.uploadAndMatchSong ==========
+// 正确路径（唯一）：
+//   getUnlockSongUrl(song) → fetch(unlock.url)  // Web 下 unlock.url 已是 /stream 代理
+//   → uploadCloudSong(file) → matchUploadedCloudSong
+//
+// 「检测付费歌曲」批量：batchImportSongsToCloud → 同上 uploadAndMatchSong（保留免费跳过）
+// 服务端自动：isPaid/isInCloud 筛选后 → 只调 uploadAndMatchSong（禁止另写上传）
 
-  const tmpFile = path.join(tmpDir, `${songId}.mp3`);
-  try {
-    await withRetry(() => downloadFile(fileUrl, tmpFile), `下载歌曲 ${songId}`);
-    const fileData = fs.readFileSync(tmpFile);
+const MIN_UPLOAD_BYTES = 800000; // 与 useSongMenu 一致
+const cloudImportsInProgress = new Set();
+// 串行上传互斥链，防止并发上传时云盘匹配互相串台
+let uploadQueue = Promise.resolve();
 
-    const boundary = "----FormBoundary" + crypto.randomBytes(16).toString("hex");
-    const displayName = artist && songName ? `${artist} - ${songName}` : `song_${songId}`;
-    const safeName =
-      displayName
-        .replace(/[\x00-\x1f\x7f]/g, "")
-        .replace(/[/:*?"<>|\\]/g, "_")
-        .trim()
-        .slice(0, 120) || `song_${songId}`;
-    const uploadFileName = `${safeName}.mp3`;
+/** 与前端 stores/setting.ts 对齐：优先跨平台酷我源与稳定网易云解析源 */
+const UNLOCK_SOURCES = ["wzapi", "suyin", "odysphere", "byfuns", "jerry", "netease"];
+const SOURCE_DELAYS = {
+  wzapi: 0,
+  suyin: 500,
+  odysphere: 2000,
+  byfuns: 3000,
+  jerry: 5000,
+  netease: 7000,
+};
 
-    const parts = [
-      Buffer.from(
-        `--${boundary}\r\nContent-Disposition: form-data; name="songFile"; filename="${uploadFileName}"\r\nContent-Type: audio/mpeg\r\n\r\n`,
-      ),
-      fileData,
-      Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="songId"\r\n\r\n${songId}\r\n`),
-      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="cloud"\r\n\r\n/recommend/\r\n`),
-      Buffer.from(`--${boundary}--\r\n`),
-    ];
-    const body = Buffer.concat(parts);
-
-    return await withRetry(async () => {
-      return new Promise((resolve, reject) => {
-        const url = new URL("/cloud", NETEASE_API);
-        const cookieParam = cookie ? `?cookie=${encodeURIComponent(cookie)}` : "";
-        const req = http.request(
-          {
-            hostname: url.hostname,
-            port: url.port,
-            path: "/cloud" + cookieParam,
-            method: "POST",
-            headers: {
-              "Content-Type": `multipart/form-data; boundary=${boundary}`,
-              "Content-Length": body.length,
-            },
-            timeout: 120000,
-          },
-          (res) => {
-            let data = "";
-            res.on("data", (chunk) => (data += chunk));
-            res.on("end", () => {
-              try {
-                resolve(JSON.parse(data));
-              } catch {
-                resolve(null);
-              }
-            });
-          },
-        );
-        req.on("error", reject);
-        req.on("timeout", () => {
-          req.destroy(new Error("Cloud upload timeout"));
-        });
-        req.write(body);
-        req.end();
-      });
-    }, `上传歌曲 ${songId}`);
-  } finally {
-    try {
-      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-    } catch {}
+function inferFileType(url) {
+  const fromUrl = String(url)
+    .match(/\.([a-z0-9]+)(?:[?#]|$)/i)?.[1]
+    ?.toLowerCase();
+  if (fromUrl && ["mp3", "flac", "wav", "m4a", "aac", "ogg", "ape"].includes(fromUrl)) {
+    return fromUrl;
   }
+  if (String(url).includes(".flac") || String(url).includes(".wav")) return "flac";
+  return "mp3";
+}
+
+function getSafeFileName(songName, artist) {
+  const artists = artist || "";
+  return `${artists ? `${artists} - ` : ""}${songName || "song"}`
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .trim();
 }
 
 /**
- * 获取歌单全部歌曲 ID（通过 trackIds）
+ * 照搬 SongManager.getUnlockSongUrl（Web）
+ * - keyword = name + "-" + artists(join " & ")
+ * - 并发请求各音源，按 UNLOCK_SOURCES 顺序取第一个成功
+ * - Web 返回 stream 代理 URL（与前端 playUrl 一致）
  */
+// 服务端自动检测也必须使用网易云原曲的完整时长
+async function getOriginalDurationMs(songId) {
+  const url = `${NETEASE_API}/song/detail?ids=${encodeURIComponent(songId)}`;
+  const response = await fetch(url, { signal: AbortSignal.timeout(12000) });
+  if (!response.ok) throw new Error("无法获取原曲时长");
+  const detail = await response.json();
+  const duration = Number(detail?.songs?.[0]?.dt);
+  if (!Number.isFinite(duration) || duration <= 0) throw new Error("原曲时长无效");
+  return duration;
+}
+
+async function getUnlockSongUrl(songId, songName, artist, preferredQuality) {
+  const artistName = artist || "";
+  const keyWord = songName + "-" + artistName;
+  if (!songId || !keyWord) return { url: undefined, rawUrl: undefined, source: undefined };
+  const durationMs = await getOriginalDurationMs(songId);
+
+  const params = new URLSearchParams({
+    id: String(songId),
+    durationMs: String(durationMs),
+    keyword: keyWord,
+    songName: songName || "",
+    artist: artistName,
+    noCookie: "true",
+    ...(preferredQuality ? { preferredQuality } : {}),
+  });
+  const controllers = [];
+  let settled = false;
+  let verified;
+  try {
+    verified = await Promise.any(
+      UNLOCK_SOURCES.map(async (server) => {
+        const controller = new AbortController();
+        controllers.push(controller);
+        const delay = SOURCE_DELAYS[server] ?? 8000;
+        if (delay) {
+          await sleep(delay);
+          if (settled || controller.signal.aborted) throw new Error("已有有效音源，取消剩余候选");
+        }
+        const result = await callUnblockApi(`/${server}?${params.toString()}`, controller.signal);
+        if (
+          result?.code !== 200 ||
+          !result.url ||
+          !/^[a-f0-9]{64}$/i.test(result.verifiedSha256 || "")
+        )
+          throw new Error("没有验证成功的完整音频");
+        return { server, result };
+      }),
+    );
+  } catch {
+    return { url: undefined, rawUrl: undefined, source: undefined, durationMs };
+  } finally {
+    settled = true;
+    for (const controller of controllers) controller.abort();
+  }
+  const rawUrl = verified.result.url;
+  const playUrl = `${UNBLOCK_API}/stream?url=${encodeURIComponent(rawUrl)}`;
+  log(`  unlock 成功: ${verified.server}`);
+  return {
+    url: playUrl,
+    rawUrl,
+    source: verified.server,
+    verifiedSha256: verified.result.verifiedSha256,
+    durationMs,
+  };
+}
+
+/**
+ * 下载经核验的解锁音频并逐字节校验 SHA-256 与魔数
+ */
+async function downloadUnlockAudioFile(songId, songName, artist, preferredQuality) {
+  const unlock = await getUnlockSongUrl(songId, songName, artist, preferredQuality);
+  if (!unlock.url) {
+    throw new Error("无法获取通过校验的解锁链接，无法上传至云盘");
+  }
+
+  let fileType = inferFileType(unlock.rawUrl || unlock.url);
+  const safeName = getSafeFileName(songName, artist);
+
+  const response = await fetch(unlock.url, { signal: AbortSignal.timeout(60000) });
+  if (!response.ok) {
+    throw new Error("下载解锁文件失败");
+  }
+  const ab = await response.arrayBuffer();
+  const fileData = Buffer.from(ab);
+  if (fileData.length < MIN_UPLOAD_BYTES) {
+    throw new Error(
+      `解锁文件过小（${(fileData.length / 1024).toFixed(0)}KB），疑似试听片段，已拒绝上传`,
+    );
+  }
+  if (crypto.createHash("sha256").update(fileData).digest("hex") !== unlock.verifiedSha256) {
+    throw new Error("下载文件与校验结果不一致，拒绝云盘上传");
+  }
+  const magic = fileData.subarray(0, 4).toString("ascii");
+  if (magic === "fLaC") fileType = "flac";
+  else if (magic.startsWith("ID3") || fileData[0] === 0xff) fileType = "mp3";
+  else if (magic === "OggS") fileType = "ogg";
+
+  return {
+    buffer: fileData,
+    size: fileData.length,
+    fileType,
+    fileName: `song_${songId}.${fileType}`,
+    displayName: safeName || String(songId),
+    source: unlock.source,
+    durationMs: unlock.durationMs,
+  };
+}
+
+/** POST 非幂等：附带 manualUpload=1 使打补丁的 NCM API 使用真实码率，且不自动重传 */
+async function uploadCloudSong(fileBuffer, fileName, fileType, cookie) {
+  const boundary = "----FormBoundary" + crypto.randomBytes(16).toString("hex");
+  const mime =
+    fileType === "flac"
+      ? "audio/flac"
+      : fileType === "m4a"
+        ? "audio/mp4"
+        : fileType === "wav"
+          ? "audio/wav"
+          : fileType === "mp3"
+            ? "audio/mpeg"
+            : `audio/${fileType}`;
+  const parts = [
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="manualUpload"\r\n\r\n1\r\n`,
+    ),
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="songFile"; filename="${fileName}"\r\nContent-Type: ${mime}\r\n\r\n`,
+    ),
+    fileBuffer,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ];
+  const body = Buffer.concat(parts);
+  return new Promise((resolve, reject) => {
+    const cookieParam = cookie ? `?cookie=${encodeURIComponent(cookie)}` : "";
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: 3000,
+        path: "/cloud" + cookieParam,
+        method: "POST",
+        headers: {
+          "Content-Type": `multipart/form-data; boundary=${boundary}`,
+          "Content-Length": body.length,
+        },
+        timeout: 150000,
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          try {
+            resolve({ httpStatus: res.statusCode, body: JSON.parse(data) });
+          } catch {
+            reject(new Error("上传响应非JSON，上传结果未知"));
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("Cloud upload timeout")));
+    req.write(body);
+    req.end();
+  });
+}
+
+async function getUserId(cookie) {
+  try {
+    const account = await callNeteaseApi("/user/account", {}, cookie);
+    const uid = account?.account?.id || account?.profile?.userId;
+    if (uid) return Number(uid);
+  } catch (e) {
+    log("获取 userId 失败:", e.message);
+  }
+  return null;
+}
+
+function getCloudSongId(item) {
+  const id = Number(item?.simpleSong?.id ?? item?.songInfo?.id ?? item?.id ?? item?.songId);
+  return Number.isFinite(id) && id > 0 ? id : undefined;
+}
+
+async function getCloudSnapshot(cookie, full = true) {
+  const limit = 200;
+  const items = [];
+  let offset = 0;
+  for (let page = 0; page < (full ? 80 : 1); page++) {
+    const data = await callNeteaseApi("/user/cloud", { limit, offset }, cookie);
+    if (data?.code !== 200 || !Array.isArray(data.data)) {
+      throw new Error("云盘查询失败，拒绝可能重复的上传");
+    }
+    const batch = data.data;
+    items.push(...batch);
+    offset += batch.length;
+    const total = Number(data.count);
+    if (
+      full &&
+      Number.isFinite(total) &&
+      total > offset &&
+      (batch.length === 0 || data.hasMore === false)
+    ) {
+      throw new Error("云盘分页不完整，拒绝可能重复的上传");
+    }
+    if (
+      batch.length === 0 ||
+      data.hasMore === false ||
+      (Number.isFinite(total) && total > 0 && offset >= total) ||
+      (!Number.isFinite(total) && batch.length < limit)
+    )
+      break;
+    if (page === 79 && full) throw new Error("云盘数据超出可安全查重的页数");
+  }
+  return { raw: items, ids: new Set(items.map(getCloudSongId).filter(Boolean)) };
+}
+
+/** 核对文件大小和文件名，且 /cloud/match 为非幂等写请求，严禁重试或循环重发 */
+async function matchUploadedCloudSong(
+  songId,
+  songName,
+  fileName,
+  fileSize,
+  beforeSnapshot,
+  cookie,
+  fromCloudImport = false,
+) {
+  const userId = await getUserId(cookie);
+  if (!userId) return false;
+
+  const normalizeFileName = (name) =>
+    typeof name === "string" ? name.normalize("NFC").trim().toLowerCase() : "";
+  const expectedNames = new Set([normalizeFileName(fileName)]);
+  if (fromCloudImport && songName) {
+    const ext = fileName.split(".").pop() || "mp3";
+    expectedNames.add(normalizeFileName(`${songName}.${ext}`));
+    expectedNames.add(normalizeFileName(`${songName}.mp3`));
+  }
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (attempt > 0) await sleep(1500);
+
+    const afterSnapshot = await getCloudSnapshot(cookie, false);
+    const addedSongs = afterSnapshot.raw.filter((item) => {
+      const cloudSongId = getCloudSongId(item);
+      return cloudSongId && !beforeSnapshot.ids.has(cloudSongId);
+    });
+
+    const candidates = addedSongs.filter((item) => {
+      if (Number(item?.fileSize) !== fileSize) return false;
+      if (getCloudSongId(item) === songId) return true;
+      const name = normalizeFileName(item?.fileName ?? item?.filename);
+      return name !== "" && expectedNames.has(name);
+    });
+    const cloudSong = candidates.length === 1 ? candidates[0] : undefined;
+    const cloudSongId = getCloudSongId(cloudSong);
+    if (!cloudSongId) continue;
+
+    if (cloudSongId === songId) {
+      log(`  已是目标 ID，无需 match: ${cloudSongId}`);
+      return true;
+    }
+
+    try {
+      const matchResult = await callNeteaseApi(
+        "/cloud/match",
+        { uid: String(userId), sid: String(cloudSongId), asid: String(songId) },
+        cookie,
+        1,
+      );
+      if (matchResult?.code === 200) {
+        log(`  match 成功: cloud ${cloudSongId} → song ${songId}`);
+        return true;
+      }
+      log(`  match 未确认:`, JSON.stringify(matchResult || {}).slice(0, 120));
+      return false;
+    } catch (e) {
+      log(`  match 异常（停止重复提交）:`, e.message);
+      return false;
+    }
+  }
+  return false;
+}
+
+const isDedupArchiveFailure = (body) => {
+  const msg = typeof body?.msg === "string" ? body.msg : "";
+  return (
+    body?.errorCode === "CLOUD_DEDUP_ARCHIVE_FAILED" ||
+    (body?.code === 404 && /uploadStatus:\s*9\b/.test(msg) && /objectKey:\s*null\b/i.test(msg))
+  );
+};
+
+// 单曲云盘导入串行互斥：全量查重 → 核验下载 → 单次上传 → 必要时 409 单次秒传 → 匹配
+async function uploadAndMatchSong(songId, songName, artist, cookie, preferredQuality) {
+  if (cloudImportsInProgress.has(songId)) throw new Error("该歌曲正在上传");
+  cloudImportsInProgress.add(songId);
+  const run = async () => {
+    const beforeSnapshot = await getCloudSnapshot(cookie);
+    if (beforeSnapshot.ids.has(songId)) {
+      return { matched: true, already: true, size: 0, source: "cloud" };
+    }
+    const { buffer, size, fileType, fileName, source, durationMs } = await downloadUnlockAudioFile(
+      songId,
+      songName,
+      artist,
+      preferredQuality,
+    );
+    let uploadResp;
+    try {
+      uploadResp = await uploadCloudSong(buffer, fileName, fileType, cookie);
+    } catch {
+      if (await matchUploadedCloudSong(songId, songName, fileName, size, beforeSnapshot, cookie)) {
+        return { matched: true, size, source, uncertainResponse: true };
+      }
+      throw new Error("云盘上传响应不明确，需先核查云盘再重试");
+    }
+    const result = uploadResp?.body;
+    if (result?.code !== 200 && result?.code !== 201) {
+      if (await matchUploadedCloudSong(songId, songName, fileName, size, beforeSnapshot, cookie)) {
+        return { matched: true, size, source, uncertainResponse: true };
+      }
+      if (isDedupArchiveFailure(result)) {
+        const md5 = crypto.createHash("md5").update(buffer).digest("hex");
+        const bitrate = Math.floor((size * 8) / (durationMs / 1000) / 1000);
+        if (Number.isFinite(bitrate) && bitrate > 0) {
+          const imported = await callNeteaseApi(
+            "/cloud/import",
+            {
+              id: String(songId),
+              song: songName || `song_${songId}`,
+              fileType,
+              fileSize: String(size),
+              bitrate: String(bitrate),
+              md5,
+              artist: artist || "",
+              album: "",
+            },
+            cookie,
+            1,
+          );
+          if (imported?.code === 200) {
+            const matched = await matchUploadedCloudSong(
+              songId,
+              songName,
+              fileName,
+              size,
+              beforeSnapshot,
+              cookie,
+              true,
+            );
+            return { matched, size, source, imported: true };
+          }
+        }
+      }
+      throw new Error(result?.message || result?.msg || "云盘上传未成功");
+    }
+    const matched = await matchUploadedCloudSong(
+      songId,
+      songName,
+      fileName,
+      size,
+      beforeSnapshot,
+      cookie,
+    );
+    return { matched, size, source, raw: result };
+  };
+
+  try {
+    const task = uploadQueue.then(run, run);
+    uploadQueue = task.catch(() => {});
+    return await task;
+  } finally {
+    cloudImportsInProgress.delete(songId);
+  }
+}
+
 async function getAllPlaylistSongs(playlistId, cookie) {
-  // 使用 GET（POST 会截断 trackIds）
-  const url = `${NETEASE_API}/playlist/detail?id=${playlistId}`;
   let detail;
   try {
-    const res = await fetch(url);
-    detail = await res.json();
+    detail = await callNeteaseApi("/playlist/detail", { id: String(playlistId) }, cookie);
   } catch (e) {
     log(`歌单 ${playlistId} 获取失败: ${e.message}`);
     return [];
@@ -600,43 +932,72 @@ async function getAllPlaylistSongs(playlistId, cookie) {
   }
 
   const trackIds = detail.playlist.trackIds.map((t) => t.id);
+  const directTracks = detail?.playlist?.tracks || [];
   log(`歌单 ${playlistId} 共 ${trackIds.length} 首歌曲`);
 
-  // 优先使用 tracks（包含 fee、dt 等完整信息）
-  if (detail?.playlist?.tracks?.length) {
-    return detail.playlist.tracks.map((t) => ({
+  // 大歌单或隐私歌单的 detail.tracks 可能被截断，需带 Cookie 分页拉全
+  if (directTracks.length >= trackIds.length && directTracks.length > 0) {
+    return directTracks.map((t) => ({
       id: t.id,
       name: t.name,
-      artist: (t.ar || []).map((a) => a.name).join(" "),
+      artist: (t.ar || []).map((a) => a.name).join(" & "),
       fee: t.fee,
-      dt: t.dt, // 时长（毫秒）
+      dt: t.dt,
     }));
   }
+
+  const allTracks = [];
+  const limit = 500;
+  for (let offset = 0; offset < trackIds.length; offset += limit) {
+    try {
+      const page = await callNeteaseApi(
+        "/playlist/track/all",
+        { id: String(playlistId), limit: String(limit), offset: String(offset) },
+        cookie,
+      );
+      if (Array.isArray(page?.songs) && page.songs.length > 0) {
+        allTracks.push(
+          ...page.songs.map((t) => ({
+            id: t.id,
+            name: t.name,
+            artist: (t.ar || []).map((a) => a.name).join(" & "),
+            fee: t.fee,
+            dt: t.dt,
+          })),
+        );
+      } else {
+        break;
+      }
+    } catch (e) {
+      log(`歌单 ${playlistId} 分页 offset=${offset} 拉取失败: ${e.message}`);
+      break;
+    }
+  }
+  if (allTracks.length > 0) return allTracks;
   return trackIds.map((id) => ({ id }));
 }
 
 /**
- * 处理单首歌曲
+ * 自动检测单曲
+ * - 保留筛选：已在云盘跳过、免费不上传
+ * - 上传本体 = 右键 importSongToCloud → uploadAndMatchSong，无分叉
  */
-async function processSong(song, cookie) {
-  // 如果歌名为空，先获取歌曲详情
+async function processSong(song, cookie, preferredQuality) {
   let songName = song.name;
-  let artist = song.artist;
-  let duration = song.dt ? Math.round(song.dt / 1000) : 0; // 转换为秒
+  let artist = song.artist || "";
   if (!songName) {
     const detail = await callNeteaseApi("/song/detail", { ids: song.id }, cookie);
     const t = detail?.songs?.[0];
     if (t) {
       songName = t.name;
-      artist = (t.ar || []).map((a) => a.name).join(" ");
-      duration = t.dt ? Math.round(t.dt / 1000) : 0;
+      artist = (t.ar || []).map((a) => a.name).join(" & ");
     } else {
       songName = `song_${song.id}`;
       artist = "";
     }
   }
 
-  // 检查是否已在云盘（ID + 歌名/歌手模糊匹配）
+  // 自动筛选：已在云盘
   try {
     const inCloud = await isInCloud(song.id, songName, artist, cookie);
     if (inCloud) {
@@ -645,44 +1006,42 @@ async function processSong(song, cookie) {
     }
   } catch {}
 
-  // 检查 fee 字段
-  let paid;
-  if (song.fee !== undefined) {
-    // fee: 0=免费, 1=VIP付费, 4=专辑付费, 8=付费购买
-    paid = song.fee === 1 || song.fee === 4 || song.fee === 8;
-    if (!paid) return { status: "skip", reason: "not_paid" };
-  } else {
-    // fallback: 调用 API 检查
-    try {
-      paid = await isPaidSong(song.id, cookie);
-    } catch (e) {
-      if (e.message.includes("Cookie")) throw e;
-      return { status: "skip", reason: "check_failed" };
+  // 与「检测付费歌曲」batch 一致：能完整免费播则跳过
+  try {
+    const skipFree = await canSkipAsFreePlayable(song.id, cookie);
+    if (skipFree) {
+      log(`可免费完整播放，跳过: ${songName} (${song.id})`);
+      return { status: "skip", reason: "free_playable" };
     }
-    if (!paid) return { status: "skip", reason: "not_paid" };
+  } catch (e) {
+    if (e.message.includes("Cookie")) throw e;
+    // 检查失败仍尝试上传（付费/无链接场景）
+    log(`免费可播检查失败，继续尝试上传: ${songName}`, e.message);
   }
 
-  log(`付费歌曲: ${songName} (${song.id})`);
+  log(`需上传: ${songName} (${song.id})`);
 
-  const unlockUrl = await getUnlockUrl(song.id, songName, artist || "", duration);
-  if (!unlockUrl) {
-    log(`  无法获取解锁 URL: ${songName}`);
-    return { status: "fail", reason: "no_unlock_url" };
+  // 与右键「导入至云盘」相同
+  try {
+    const result = await uploadAndMatchSong(
+      song.id,
+      songName,
+      artist || "",
+      cookie,
+      preferredQuality,
+    );
+    log(
+      `  已上传: ${songName}${result.matched ? "（已匹配原曲）" : "（匹配未确认）"} via ${result.source || "?"} size=${result.size || 0}`,
+    );
+    return {
+      status: "uploaded",
+      matched: !!result.matched,
+      source: result.source,
+    };
+  } catch (e) {
+    log(`  上传失败: ${songName}`, e.message);
+    return { status: "fail", reason: e.message || "upload_failed" };
   }
-
-  log(`  解锁URL获取成功: ${songName} - ${artist} → ${unlockUrl.substring(0, 80)}...`);
-
-  const uploadResult = await uploadToCloud(song.id, unlockUrl, cookie, songName, artist || "");
-  if (
-    uploadResult?.code === 200 ||
-    uploadResult?.code === 201 ||
-    uploadResult?.uploadStatus === 9
-  ) {
-    log(`  已上传: ${songName}`);
-    return { status: "uploaded" };
-  }
-  log(`  上传失败: ${songName}`, JSON.stringify(uploadResult || {}).slice(0, 100));
-  return { status: "fail", reason: "upload_failed" };
 }
 
 /**
@@ -736,9 +1095,7 @@ async function detectNewSongs() {
 
         // 熔断：新增数量异常大，可能是基线丢失
         if (newSongs.length > 50) {
-          log(
-            `歌单 ${playlistId} 新增 ${newSongs.length} 首，数量异常，可能基线丢失，跳过本轮`,
-          );
+          log(`歌单 ${playlistId} 新增 ${newSongs.length} 首，数量异常，可能基线丢失，跳过本轮`);
           continue;
         }
 
@@ -750,7 +1107,7 @@ async function detectNewSongs() {
 
         for (const song of newSongs) {
           try {
-            const result = await processSong(song, config.cookie);
+            const result = await processSong(song, config.cookie, config.quality);
             if (result.status === "uploaded") uploadedCount++;
             else if (result.status === "fail") failedCount++;
           } catch (e) {
@@ -805,7 +1162,7 @@ async function detectAllSongs() {
   log("手动全量检测开始...");
 
   const results = [];
-  const PARALLEL_LIMIT = 15; // 并行处理
+  const PARALLEL_LIMIT = 4; // 指纹计算需要控制容器内存与并发
 
   try {
     // 预加载云盘歌曲 ID，避免每首都查一次
@@ -822,7 +1179,9 @@ async function detectAllSongs() {
         if (r.data.length < 200) break;
         offset += 200;
       }
-      log(`云盘已有 ${cloudIds.size} 首歌曲 (预加载耗时 ${((Date.now() - startTime) / 1000).toFixed(1)}s)`);
+      log(
+        `云盘已有 ${cloudIds.size} 首歌曲 (预加载耗时 ${((Date.now() - startTime) / 1000).toFixed(1)}s)`,
+      );
     } catch {}
 
     for (const playlistId of config.playlists) {
@@ -868,13 +1227,14 @@ async function detectAllSongs() {
               break;
             }
             failedCount++;
-          }
-          else skippedCount++;
+          } else skippedCount++;
         }
         const processed = Math.min(i + batchSize, songs.length);
         const elapsed = (Date.now() - startTime) / 1000;
         const speed = (processed / elapsed).toFixed(1);
-        log(`  进度: ${processed}/${songs.length} (${speed}首/秒), 上传 ${uploadedCount}, 跳过 ${skippedCount}, 失败 ${failedCount}`);
+        log(
+          `  进度: ${processed}/${songs.length} (${speed}首/秒), 上传 ${uploadedCount}, 跳过 ${skippedCount}, 失败 ${failedCount}`,
+        );
       }
 
       const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
@@ -926,11 +1286,18 @@ async function snapshotBaseline(config) {
 
 function startConfigServer() {
   const server = http.createServer((req, res) => {
-    // Host 白名单校验
-    const ALLOWED_HOSTS = (process.env.ALLOWED_HOSTS || "127.0.0.1:3002,localhost").split(",");
-    const reqHost = (req.headers.host || "").split(":")[0];
-    if (!ALLOWED_HOSTS.some((h) => h.startsWith(reqHost))) {
-      return jsonResponse(res, 421, { code: 421, message: "Misdirected Request" });
+    // 仅在显式配置 ALLOWED_HOSTS 时启用精确 Host 白名单校验，避免远程 Web 访问被误拦或前缀绕过
+    if (process.env.ALLOWED_HOSTS) {
+      const allowed = process.env.ALLOWED_HOSTS.split(",")
+        .map((h) => h.trim().toLowerCase())
+        .filter(Boolean);
+      const rawHost = String(req.headers.host || "")
+        .trim()
+        .toLowerCase();
+      const hostName = rawHost.replace(/:\d+$/, "");
+      if (!rawHost || !allowed.some((h) => h === rawHost || h.replace(/:\d+$/, "") === hostName)) {
+        return jsonResponse(res, 421, { code: 421, message: "Misdirected Request" });
+      }
     }
 
     let body = "";
@@ -952,21 +1319,19 @@ function startConfigServer() {
         return res.end();
       }
 
-      // GET /status - 无认证
+      // GET /status - 仅暴露最小健康状态，不泄露敏感配置
       if (url.pathname === "/status" && req.method === "GET") {
         const config = readConfig();
         return jsonResponse(res, 200, {
           code: 200,
           data: {
             enabled: config?.enabled || false,
-            playlistCount: config?.playlists?.length || 0,
-            interval: config?.interval || DEFAULT_INTERVAL,
             isDetecting,
           },
         });
       }
 
-      // 以下接口需要 API Key 认证
+      // 以下接口强制校验 API Key
       if (!authenticate(req)) {
         return jsonResponse(res, 401, { code: 401, message: "Unauthorized" });
       }
@@ -979,10 +1344,8 @@ function startConfigServer() {
           interval: DEFAULT_INTERVAL,
         };
         const safe = { ...config };
-        if (safe.cookie) {
-          safe.hasCookie = true;
-          delete safe.cookie;
-        }
+        safe.hasCookie = Boolean(safe.cookie);
+        delete safe.cookie;
         delete safe.apiKey;
         return jsonResponse(res, 200, { code: 200, data: safe });
       }
@@ -995,14 +1358,18 @@ function startConfigServer() {
           const validated = {};
 
           if ("enabled" in input) {
-            if (typeof input.enabled !== "boolean")
-              throw new Error("enabled 必须是布尔值");
+            if (typeof input.enabled !== "boolean") throw new Error("enabled 必须是布尔值");
             validated.enabled = input.enabled;
           }
           if ("cookie" in input) {
             if (typeof input.cookie !== "string" || input.cookie.length > 4096)
               throw new Error("cookie 非法");
-            validated.cookie = input.cookie;
+            // 前端隐藏已保存 Cookie，未显式传 clearCookie 时禁止空字符串覆盖旧凭证
+            if (input.cookie.trim() !== "") {
+              validated.cookie = input.cookie.trim();
+            } else if (input.clearCookie === true) {
+              validated.cookie = "";
+            }
           }
           if ("playlists" in input) {
             if (!Array.isArray(input.playlists) || input.playlists.length > 50)
@@ -1018,6 +1385,11 @@ function startConfigServer() {
             if (!Number.isFinite(n) || n < MIN_INTERVAL)
               throw new Error(`interval 不能小于 ${MIN_INTERVAL}ms`);
             validated.interval = n;
+          }
+          if ("quality" in input) {
+            if (!["standard", "exhigh", "lossless"].includes(input.quality))
+              throw new Error("quality 仅支持 standard/exhigh/lossless");
+            validated.quality = input.quality;
           }
 
           const current = readConfig() || {};
@@ -1058,9 +1430,11 @@ function startConfigServer() {
           return jsonResponse(res, 200, { code: 200, message: "检测正在进行中" });
         }
         log("手动触发全量检测");
-        detectAllSongs().then((result) => {
-          if (result.error) log("全量检测失败:", result.error);
-        }).catch((e) => log("全量检测异常:", e.message));
+        detectAllSongs()
+          .then((result) => {
+            if (result.error) log("全量检测失败:", result.error);
+          })
+          .catch((e) => log("全量检测异常:", e.message));
         return jsonResponse(res, 200, { code: 200, message: "已触发全量检测" });
       }
 

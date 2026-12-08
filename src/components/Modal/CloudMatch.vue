@@ -9,6 +9,7 @@
           <n-input-number
             v-model:value="matchFormData.asid"
             :show-button="false"
+            :disabled="matchRequestStatus !== 'idle'"
             placeholder="请输入要匹配的歌曲 ID"
             @input="isSongNormal = false"
           />
@@ -28,7 +29,16 @@
     </n-collapse-transition>
     <n-flex class="menu" justify="end">
       <n-button strong secondary @click="emit('close')"> 取消 </n-button>
-      <n-button type="primary" strong secondary @click="correctSong"> 确认纠正 </n-button>
+      <n-button
+        type="primary"
+        strong
+        secondary
+        :disabled="matchRequestStatus !== 'idle'"
+        :loading="matchRequestStatus === 'pending'"
+        @click="correctSong"
+      >
+        确认纠正
+      </n-button>
     </n-flex>
   </div>
 </template>
@@ -63,6 +73,8 @@ const dataStore = useDataStore();
 // 验证结果
 const isSongNormal = ref<boolean>(false);
 const matchSongData = ref<SongType | null>(null);
+// 请求结果不明确时禁用本弹窗重复提交，须关闭并核查云盘后再操作
+const matchRequestStatus = ref<"idle" | "pending" | "uncertain" | "complete">("idle");
 
 // 表单数据
 const matchFormData = ref<MatchFormType>({ sid: props.id, asid: null });
@@ -94,6 +106,7 @@ const testSongId = debounce(
 // 歌曲纠正
 const correctSong = debounce(
   async () => {
+    if (matchRequestStatus.value !== "idle") return;
     const userId = dataStore.userData.userId;
     if (!matchFormData.value.asid || !userId) {
       window.$message.warning("获取必要信息失败，请重试");
@@ -107,18 +120,31 @@ const correctSong = debounce(
       window.$message.warning("歌曲未通过验证，请重试");
       return;
     }
-    // 开始纠正
-    const result = await matchCloudSong(userId, matchFormData.value.sid, matchFormData.value.asid);
-    if (result.code === 200) {
-      emit("close");
-      // 修改信息
-      if (matchSongData.value) {
-        dataStore.cloudPlayList[props.index] = matchSongData.value;
-        dataStore.setCloudPlayList(dataStore.cloudPlayList);
+    // debounce 只能防连续点击，不能阻止前一次网络请求尚未结束时的重复纠正
+    matchRequestStatus.value = "pending";
+    try {
+      const result = await matchCloudSong(
+        userId,
+        matchFormData.value.sid,
+        matchFormData.value.asid,
+      );
+      if (result?.code === 200) {
+        matchRequestStatus.value = "complete";
+        emit("close");
+        if (matchSongData.value) {
+          dataStore.cloudPlayList[props.index] = matchSongData.value;
+          dataStore.setCloudPlayList(dataStore.cloudPlayList);
+        }
+        window.$message.success("歌曲信息纠正成功");
+      } else {
+        matchRequestStatus.value = "uncertain";
+        window.$message.error(result?.message || "纠正结果未确认，请刷新云盘检查后再操作");
       }
-      window.$message.success("歌曲信息纠正成功");
-    } else {
-      window.$message.error(result.message || "纠正失败，请重试");
+    } catch {
+      matchRequestStatus.value = "uncertain";
+      window.$message.error("纠正请求结果不确定，请先刷新云盘检查后再决定是否重试");
+    } finally {
+      if (matchRequestStatus.value === "pending") matchRequestStatus.value = "idle";
     }
   },
   300,

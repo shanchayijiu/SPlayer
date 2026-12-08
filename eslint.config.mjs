@@ -76,6 +76,19 @@ export default [
     },
   },
   {
+    // Docker 脚本部署时位于无 package.json 的目录，按 CommonJS 解析
+    files: ["docker-auto-detect.js", "docker-unblock-api.js"],
+    languageOptions: {
+      globals: { ...globals.node },
+      sourceType: "commonjs",
+    },
+    rules: {
+      "@typescript-eslint/no-require-imports": "off",
+      "no-empty": ["error", { allowEmptyCatch: true }],
+      "no-redeclare": ["error", { builtinGlobals: false }],
+    },
+  },
+  {
     files: ["**/.eslintrc.{js,cjs}"],
 
     languageOptions: {

@@ -212,10 +212,16 @@ const audioSourceOptions = computed(() => {
   return options;
 });
 
-/** 是否可以切换音频源 */
+/** 第三方音源只用于未存入云盘的 VIP / EP 歌曲 */
 const canSwitchSource = computed(() => {
   const song = musicStore.playSong;
-  return !song.path && song.type === "song" && !song.pc;
+  return (
+    !song.path &&
+    song.type === "song" &&
+    !song.pc &&
+    (song.free === 1 || song.free === 4) &&
+    settingStore.useSongUnlock
+  );
 });
 
 /** 音频源名称映射 */
@@ -224,6 +230,11 @@ const sourceMap: Record<string, string> = {
   [SongUnlockServer.NETEASE]: "Netease",
   [SongUnlockServer.KUWO]: "Kuwo",
   [SongUnlockServer.BODIAN]: "Bodian",
+  [SongUnlockServer.SUYIN]: "Suyin Kuwo",
+  [SongUnlockServer.WZAPI]: "WZAPI",
+  [SongUnlockServer.ODYS]: "Odysphere",
+  [SongUnlockServer.BYFUNS]: "Byfuns",
+  [SongUnlockServer.JERRY]: "JerryMusic",
   local: "Local",
   streaming: "Streaming",
 };

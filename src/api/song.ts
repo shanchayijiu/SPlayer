@@ -1,6 +1,7 @@
 import { isElectron } from "@/utils/env";
 import { defaultAMLLDbServer, songLevelData } from "@/utils/meta";
 import { SongUnlockServer } from "@/core/player/SongManager";
+import type { CloudUploadQuality } from "@/utils/cloudUploadQuality";
 import { useSettingStore } from "@/stores";
 import request from "@/utils/request";
 
@@ -69,12 +70,32 @@ export const unlockSongUrl = (
   server: SongUnlockServer,
   songName?: string,
   artist?: string,
+  durationMs?: number,
+  preferredQuality?: CloudUploadQuality,
+  signal?: AbortSignal,
 ) => {
-  const params = server === SongUnlockServer.NETEASE ? { id } : { keyword, songName, artist };
+  const params = { id, keyword, songName, artist, durationMs, preferredQuality };
+
+  // 检查是否配置了 UnblockAPI 服务器地址 (Web版本使用)
+  let baseURL = "/api/unblock";
+  if (typeof window !== "undefined") {
+    try {
+      const settingStore = useSettingStore();
+      // Web版本：如果用户配置了自定义地址，使用配置的地址；否则使用默认相对路径
+      if (settingStore.unblockApiServer && !isElectron) {
+        baseURL = settingStore.unblockApiServer;
+      }
+    } catch {
+      // 忽略导入错误，使用默认地址
+    }
+  }
+
   return request({
-    baseURL: "/api/unblock",
+    baseURL,
     url: `/${server}`,
     params: { ...params, noCookie: true },
+    timeout: 90000,
+    signal,
   });
 };
 

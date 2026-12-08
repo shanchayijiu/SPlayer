@@ -1,5 +1,5 @@
 import { app, dialog, ipcMain, shell } from "electron";
-import { access, mkdir, unlink, writeFile, stat } from "node:fs/promises";
+import { access, mkdir, unlink, writeFile, stat, readFile } from "node:fs/promises";
 import { isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { ipcLog } from "../logger";
@@ -9,6 +9,8 @@ import { MusicMetadataService } from "../services/MusicMetadataService";
 import { useStore } from "../store";
 import { chunkArray } from "../utils/helper";
 import { processMusicList } from "../utils/format";
+import { downloadFingerprintAudio } from "../../server/unblock/fingerprint";
+import { takeVerifiedUploadAudio } from "../../server/unblock/verified-upload-audio";
 
 /** 本地音乐服务 */
 const localMusicService = new LocalMusicService();
@@ -215,9 +217,33 @@ const initFileIpc = (): void => {
   // 默认文件夹
   ipcMain.handle(
     "get-default-dir",
-    (_event, type: "documents" | "downloads" | "pictures" | "music" | "videos"): string => {
+    (
+      _event,
+      type: "documents" | "downloads" | "pictures" | "music" | "videos" | "temp",
+    ): string => {
       return app.getPath(type);
     },
+  );
+
+  // 读取文件
+  ipcMain.handle("read-file", async (_, path: string) => {
+    try {
+      const resolvedPath = resolve(path);
+      return await readFile(resolvedPath);
+    } catch (err) {
+      ipcLog.error("Failed to read file:", err);
+      throw err;
+    }
+  });
+
+  // 下载经过服务端声纹验证的候选音频，避免渲染进程跨域请求被 CORS 拦截
+  ipcMain.handle("fetch-remote-audio", async (_, url: string) => {
+    return await downloadFingerprintAudio(url);
+  });
+
+  // 手动上传一次性领取刚通过声纹验证的同一份音频，失败由客户端按SHA安全回退
+  ipcMain.handle("take-verified-upload-audio", (_, token: string, songId: number, sha256: string) =>
+    takeVerifiedUploadAudio(token, songId, sha256),
   );
 
   // 本地音乐同步（批量流式传输）

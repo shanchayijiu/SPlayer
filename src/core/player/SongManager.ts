@@ -15,6 +15,7 @@ import { formatSongsList } from "@/utils/format";
 import { toFileUrl } from "@/utils/fileUrl";
 import { AI_AUDIO_LEVELS } from "@/utils/meta";
 import { handleSongQuality } from "@/utils/helper";
+import type { CloudUploadQuality } from "@/utils/cloudUploadQuality";
 import { openUserLogin } from "@/utils/modal";
 
 /**
@@ -23,7 +24,15 @@ import { openUserLogin } from "@/utils/modal";
 export enum SongUnlockServer {
   NETEASE = "netease",
   BODIAN = "bodian",
+  SUYIN = "suyin",
+  WZAPI = "wzapi",
+  ODYS = "odysphere",
+  BYFUNS = "byfuns",
+  JERRY = "jerry",
   KUWO = "kuwo",
+  KUGOU = "kugou",
+  QQ = "qq",
+  MIGU = "migu",
 }
 
 /** 歌曲播放地址信息 */
@@ -40,6 +49,10 @@ export type AudioSource = {
   quality?: QualityType;
   /** 音源 */
   source?: AudioSourceType;
+  /** 服务端已确认声音指纹的完整音频 SHA-256 */
+  /** 仅手动云盘上传：已验证的整曲音频临时领取令牌 */
+  verifiedAudioToken?: string;
+  verifiedSha256?: string;
 };
 
 /**
@@ -214,10 +227,10 @@ class SongManager {
     }
 
     const res = await songUrl(id, level as any);
-    console.log(`🌐 ${id} music data:`, res);
-
     // 兼容新旧接口的数据结构
     const songData = Array.isArray(res.data) ? res.data[0] : res.data?.[0];
+    // 登录后的播放响应可能含临时签名URL，不输出完整响应对象
+    console.info(`[SongUrl] ${id} level=${level} usable=${Boolean(songData?.url)}`);
 
     // 是否有播放地址
     if (!songData || !songData?.url) return { id, url: undefined };
@@ -266,26 +279,11 @@ class SongManager {
   public getUnlockSongUrl = async (
     song: SongType,
     specificSource?: string,
+    preferredQuality?: CloudUploadQuality,
   ): Promise<AudioSource> => {
     const settingStore = useSettingStore();
     const songId = song.id;
-    // 优先检查本地缓存 (仅在未指定源或指定为 auto 时)
-    if (!specificSource || specificSource === "auto") {
-      const cachedUrl = await this.checkLocalCache(songId);
-      if (cachedUrl) {
-        // Auto 模式下命中缓存，尝试获取第一个启用的源作为标识
-        let source: AudioSourceType = SongUnlockServer.NETEASE;
-        const firstEnabled = settingStore.songUnlockServer.find((s) => s.enabled);
-        if (firstEnabled) source = firstEnabled.key as AudioSourceType;
-        return {
-          id: songId,
-          url: cachedUrl,
-          isUnlocked: true,
-          source,
-          quality: QualityType.HQ,
-        };
-      }
-    }
+    // 解锁必须重新取得经过声音指纹验证的音源，不能先返回历史缓存
     const artistName = Array.isArray(song.artists)
       ? song.artists.map((a) => a.name).join(" & ")
       : song.artists;
@@ -308,41 +306,91 @@ class SongManager {
       return { id: songId, url: undefined };
     }
 
-    // 并发执行
-    const results = await Promise.allSettled(
-      servers.map((server) =>
-        unlockSongUrl(songId, keyWord, server, song.name, String(artistName || "")).then(
-          (result) => ({
-            server,
-            result,
-            success: result.code === 200 && !!result.url,
-          }),
-        ),
-      ),
+    // 跨平台酷我源(SUYIN)与网易云解析源(WZAPI)并列第一梯队，避免灰歌干等
+    servers = [...new Set(servers)];
+    const sourceDelays = new Map<SongUnlockServer, number>([
+      [SongUnlockServer.WZAPI, 0],
+      [SongUnlockServer.SUYIN, 500],
+      [SongUnlockServer.ODYS, 2000],
+      [SongUnlockServer.BYFUNS, 3000],
+      [SongUnlockServer.JERRY, 5000],
+      [SongUnlockServer.NETEASE, 7000],
+    ]);
+    const fallbackDelay = 10000;
+    // 只配置单一或少量音源时，首个候选也立即启动，不能强制等额外数秒。
+    const firstDelay = Math.min(
+      ...servers.map((server) => sourceDelays.get(server) ?? fallbackDelay),
     );
-
-    // 按顺序找成功项
-    for (const r of results) {
-      if (r.status === "fulfilled" && r.value.success) {
-        const unlockUrl = r.value?.result?.url;
-        // 解锁成功后，触发下载
-        this.triggerCacheDownload(songId, unlockUrl);
-        // 推断音质
-        let quality = QualityType.HQ;
-        if (unlockUrl && (unlockUrl.includes(".flac") || unlockUrl.includes(".wav"))) {
-          quality = QualityType.SQ;
-        }
-        console.log(`最终音质判断：详细输出：`, { unlockUrl, quality });
-        return {
-          id: songId,
-          url: unlockUrl,
-          isUnlocked: true,
-          quality,
-          source: r.value.server,
-        };
-      }
+    // Promise.any只决定首胜，不会自行停止已发出的HTTP/声纹下载。
+    // 为每个候选保留独立取消信号，胜者出现后断开其余Fastify请求。
+    const controllers = new Map<SongUnlockServer, AbortController>();
+    let settled = false;
+    // 只等待最先通过声音指纹的音源，不再被其他超时或失效音源拖住
+    let verified: { server: SongUnlockServer; result: Awaited<ReturnType<typeof unlockSongUrl>> };
+    try {
+      verified = await Promise.any(
+        servers.map(async (server) => {
+          const controller = new AbortController();
+          controllers.set(server, controller);
+          const delay = (sourceDelays.get(server) ?? fallbackDelay) - firstDelay;
+          if (delay) {
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            if (settled || controller.signal.aborted)
+              throw new Error("已有音源通过校验，取消剩余候选");
+          }
+          try {
+            const result = await unlockSongUrl(
+              songId,
+              keyWord,
+              server,
+              song.name,
+              String(artistName || ""),
+              song.duration,
+              preferredQuality,
+              controller.signal,
+            );
+            if (
+              result.code !== 200 ||
+              !result.url ||
+              !/^[a-f0-9]{64}$/i.test(result.verifiedSha256 || "")
+            ) {
+              throw new Error(`接口未返回经过声纹验证的完整音频（code=${result.code}）`);
+            }
+            return { server, result };
+          } catch (error) {
+            if (!controller.signal.aborted) {
+              console.warn(
+                `[Unlock] ${songId} 音源 ${server} 失败：`,
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+            throw error;
+          }
+        }),
+      );
+    } catch {
+      console.warn(`[Unlock] ${songId} 的 ${servers.length} 个已启用音源均未通过验证`);
+      return { id: songId, url: undefined };
+    } finally {
+      settled = true;
+      // 有效胜者已返回：主动断开其他HTTP，服务器通过reply.close中止实际候选下载。
+      for (const controller of controllers.values()) controller.abort();
     }
-    return { id: songId, url: undefined };
+
+    const rawUrl = verified.result.url;
+    let quality = QualityType.HQ;
+    if (rawUrl.includes(".flac") || rawUrl.includes(".wav")) quality = QualityType.SQ;
+    const playUrl = !isElectron ? `/api/unblock/stream?url=${encodeURIComponent(rawUrl)}` : rawUrl;
+    console.info(`[Unlock] ${songId} 通过音源 ${verified.server} 的声音指纹验证`);
+    return {
+      id: songId,
+      url: playUrl,
+      isUnlocked: true,
+      quality,
+      source: verified.server,
+      verifiedSha256: verified.result.verifiedSha256,
+      verifiedAudioToken: preferredQuality ? verified.result.verifiedAudioToken : undefined,
+    };
   };
 
   /**
@@ -425,41 +473,52 @@ class SongManager {
         return this.nextPrefetch;
       }
 
-      // 在线歌曲：优先官方，其次解灰
+      // 免费歌和已上传云盘歌曲只使用官方；仅普通 VIP/EP 歌曲需要解锁
       const songId = nextSong.type === "radio" ? nextSong.dj?.id : nextSong.id;
       if (!songId) return;
-      // 是否可解锁
-      const canUnlock = isElectron && nextSong.type !== "radio" && settingStore.useSongUnlock;
-      // 先请求官方地址
-      const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, false);
-      if (officialUrl && !isTrial) {
-        // 官方可播放且非试听
-        this.nextPrefetch = {
-          id: songId,
-          url: officialUrl,
-          isUnlocked: false,
-          quality,
-          source: "official",
-        };
-        return this.nextPrefetch;
-      } else if (canUnlock) {
-        // 官方失败或为试听时尝试解锁
+      const isPaidSong =
+        nextSong.type !== "radio" && (nextSong.free === 1 || nextSong.free === 4) && !nextSong.pc;
+      const canUnlock = isPaidSong && settingStore.useSongUnlock;
+
+      if (canUnlock) {
+        // 付费歌：优先 unlock
         const unlockUrl = await this.getUnlockSongUrl(nextSong);
         if (unlockUrl.url) {
           this.nextPrefetch = { id: songId, url: unlockUrl.url, isUnlocked: true };
           return this.nextPrefetch;
+        }
+        // unlock 失败再试官方
+        const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, false);
+        if (officialUrl && !isTrial) {
+          this.nextPrefetch = {
+            id: songId,
+            url: officialUrl,
+            isUnlocked: false,
+            quality,
+            source: "official",
+          };
+          return this.nextPrefetch;
         } else if (officialUrl && settingStore.playSongDemo) {
-          // 解锁失败，若官方为试听且允许试听，保留官方试听地址
           this.nextPrefetch = { id: songId, url: officialUrl, source: "official" };
           return this.nextPrefetch;
-        } else {
-          return;
         }
-      } else {
-        // 不可解锁，仅保留官方结果（可能为空）
-        this.nextPrefetch = { id: songId, url: officialUrl, source: "official" };
+        return;
+      }
+
+      // 免费歌 / 云盘歌：只预载官方音源，官方不可用时不请求第三方
+      const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!nextSong.pc);
+      if (officialUrl && (!isTrial || settingStore.playSongDemo)) {
+        this.nextPrefetch = {
+          id: songId,
+          url: officialUrl,
+          isUnlocked: false,
+          isTrial,
+          quality,
+          source: "official",
+        };
         return this.nextPrefetch;
       }
+      return;
     } catch (error) {
       console.error("❌ 预加载下一首歌曲地址失败", error);
       return;
@@ -513,6 +572,9 @@ class SongManager {
     // 在线歌曲
     const songId = song.type === "radio" ? song.dj?.id : song.id;
     if (!songId) return { id: 0, url: undefined, quality: undefined, isUnlocked: false };
+    // 仅普通 VIP/EP 歌曲允许播放时使用第三方；免费及云盘歌曲只走官方
+    const isPaidSong = song.type !== "radio" && (song.free === 1 || song.free === 4) && !song.pc;
+    const canUnlock = isPaidSong && settingStore.useSongUnlock;
 
     // 检查缓存并返回
     if (
@@ -521,26 +583,23 @@ class SongManager {
       this.nextPrefetch.id === songId &&
       settingStore.useNextPrefetch
     ) {
-      console.log(`🚀 [${songId}] 使用预加载缓存播放`);
       const cachedSource = this.nextPrefetch;
       this.nextPrefetch = undefined;
-      return cachedSource;
+      // 同一歌曲可能在其他上下文预载过第三方：非付费歌只能复用官方预载
+      if (cachedSource.source === "official" || (isPaidSong && settingStore.useSongUnlock)) {
+        console.log(`🚀 [${songId}] 使用预加载缓存播放`);
+        return cachedSource;
+      }
+      console.info(`[Source] ${songId} 忽略非官方预载，重新请求官方音源`);
     }
 
     // 在线获取
     try {
-      // 是否可解锁
-      const canUnlock = isElectron && song.type !== "radio" && settingStore.useSongUnlock;
-
-      // 如果指定了非官方源，直接走解锁流程
-      if (forceSource && forceSource !== "auto") {
-        if (!canUnlock) {
-          // 如果不支持解锁但请求了非官方源，返回失败
-          return { id: songId, url: undefined };
-        }
+      // 只有付费且允许解锁的歌曲，才响应手动指定的第三方源
+      if (forceSource && forceSource !== "auto" && canUnlock) {
         const unlockUrl = await this.getUnlockSongUrl(song, forceSource);
         if (unlockUrl.url) {
-          console.log(`🔓 [${songId}] 指定源解锁成功: ${forceSource}`, unlockUrl);
+          console.info(`[Unlock] ${songId} 指定音源 ${forceSource} 已通过校验`);
           return unlockUrl;
         } else {
           // 指定源失败，不回退
@@ -548,27 +607,33 @@ class SongManager {
         }
       }
 
-      // 如果指定了官方源，或未指定 (默认优先官方)
-      // 尝试获取官方链接
-      const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!song.pc);
-      // 如果官方链接有效且非试听（或者用户接受试听）
-      if (officialUrl && (!isTrial || (isTrial && settingStore.playSongDemo))) {
-        if (isTrial) window.$message.warning("当前歌曲仅可试听");
-        return { id: songId, url: officialUrl, quality, isUnlocked: false, source: "official" };
-      }
-      // 如果官方失败（或被跳过），且未强制指定 auto (或者指定了 auto 但允许回退 - 即 Auto 模式)
+      // 付费歌：优先 unlock
       if ((!forceSource || forceSource === "auto") && canUnlock) {
+        console.log(`🔓 [${songId}] 付费歌曲，优先 unlock`);
         const unlockUrl = await this.getUnlockSongUrl(song);
         if (unlockUrl.url) {
-          console.log(`🔓 [${songId}] 解锁成功`, unlockUrl);
+          console.info(`[Unlock] ${songId} 音源 ${unlockUrl.source || "unknown"} 已通过校验`);
           return unlockUrl;
+        }
+        // unlock 失败再回退官方（可能是试听）
+        const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!song.pc);
+        if (officialUrl && (!isTrial || (isTrial && settingStore.playSongDemo))) {
+          if (isTrial) window.$message.warning("当前歌曲仅可试听");
+          return { id: songId, url: officialUrl, quality, isUnlocked: false, source: "official" };
+        }
+      } else {
+        // 免费歌 / 云盘：只使用官方，不在失败或试听时请求第三方
+        const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!song.pc);
+        if (officialUrl && (!isTrial || settingStore.playSongDemo)) {
+          if (isTrial) window.$message.warning("当前歌曲仅可试听");
+          return { id: songId, url: officialUrl, quality, isUnlocked: false, source: "official" };
         }
       }
       // 最后的兜底：检查本地是否有缓存（不区分音质）
-      if (!forceSource || forceSource === "auto") {
+      if (canUnlock && (!forceSource || forceSource === "auto")) {
         const fallbackUrl = await this.checkLocalCache(songId);
         if (fallbackUrl) {
-          console.log(`🚀 [${songId}] 网络请求失败，使用本地缓存兜底`, fallbackUrl);
+          console.info(`[Cache] ${songId} 使用本地缓存兜底`);
           return {
             id: songId,
             url: fallbackUrl,
@@ -580,10 +645,10 @@ class SongManager {
       }
       // 无可用源
       return { id: songId, url: undefined, quality: undefined, isUnlocked: false };
-    } catch (e) {
-      console.error(`❌ [${songId}] 获取音频源异常:`, e);
+    } catch {
+      console.error(`[Song] ${songId} 获取音频源异常，尝试本地缓存兜底`);
       // 异常时的兜底：检查本地是否有缓存
-      if (!forceSource || forceSource === "auto") {
+      if (canUnlock && (!forceSource || forceSource === "auto")) {
         const fallbackUrl = await this.checkLocalCache(songId);
         if (fallbackUrl) {
           console.log(`🚀 [${songId}] 获取异常，使用本地缓存兜底`);

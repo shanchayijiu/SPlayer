@@ -20,9 +20,14 @@ const initAppServer = async () => {
     });
     // 注册插件
     server.register(fastifyCookie);
-    server.register(fastifyMultipart);
-    // 生产环境启用静态文件
-    if (!isDev) {
+    // 默认文件大小上限为1MiB，付费歌曲MP3/FLAC上传必然失败
+    // 声纹下载限制80MiB；额外预留multipart开销，单次仅允许1个上传文件
+    server.register(fastifyMultipart, {
+      limits: { fileSize: 84 * 1024 * 1024, files: 1, fields: 8 },
+    });
+    // 开发 Vite 正在运行时由 Vite 提供页面；直接运行已构建的 Electron 时
+    // 即使 app.isPackaged=false，也必须提供 out/renderer 中的加载页和主界面。
+    if (!isDev || !process.env["ELECTRON_RENDERER_URL"]) {
       serverLog.info("📂 Serving static files from /renderer");
       server.register(fastifyStatic, {
         root: join(__dirname, "../renderer"),

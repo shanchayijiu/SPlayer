@@ -5,6 +5,7 @@
     :show="dropdownShow"
     :options="dropdownOptions"
     class="song-list-menu"
+    scrollable
     placement="bottom-start"
     trigger="manual"
     size="large"
@@ -121,6 +122,10 @@ defineExpose({ openDropdown });
 <style lang="scss">
 .delete-mata {
   display: flex;
+}
+// 长菜单使用 Naive UI 原生滚动，子菜单由框架 Portal 弹出，避免被外层 overflow 裁剪
+.song-list-menu {
+  max-height: min(44vh, 300px);
 }
 .song-list-card {
   width: 100%;

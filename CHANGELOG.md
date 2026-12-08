@@ -18,6 +18,13 @@
   - 新增：lofi, acoustic, instrumental, karaoke, unplugged, a cappella, demo
   - 新增：重制版, 翻录, 交响乐, 管弦, 钢琴曲, 吉他曲, 纯伴奏
   - 新增：铃声剪, 剪辑版, 片段, 高潮版, 30秒, 60秒
+- ☁️ **批量云盘上传**：支持批量将付费歌曲上传到云盘
+  - 通过 unlock 解锁获取完整音频文件（声纹+时长+真实音质校验，无试听曲目走严格元信息兜底）
+  - 自动跳过可免费播放的歌曲与云盘已有歌曲
+  - 禁用非幂等 POST 自动重传，避免云盘产生重复文件
+  - 支持 Electron 和 Web / Docker 环境
+  - 详细的上传进度和结果统计
+- 🎧 **网易云官方听歌打卡**：接入 `/scrobble` 上报真实播放时长，同步计入官方每周排行与听歌次数
 
 ### 改进
 
@@ -29,5 +36,10 @@
 ### 修复
 
 - 🔧 修复自动检测服务未启动的提示问题
-- 🔧 移除 API Key 认证，简化配置流程
+- 🔧 恢复并加固自动检测服务端 API Key 鉴权（支持 `AUTO_DETECT_API_KEY` 环境变量）与防空 Cookie 覆盖
 - 🔧 修复版本后缀过滤不完整导致播放错误版本的问题
+- 🔧 修复批量云盘上传功能缺失的问题（batchImportSongsToCloud 函数实现）
+- 🔧 修复播放「先官方失败再切 unlock」：付费歌（fee=1/4）默认直接 unlock，免费歌走官方
+- 🔧 去掉 Docker nginx 对 `/song/url/v1` 强制 `unblock=true`，避免官方接口超时
+- 🔧 修复云盘上传约 30s / 不匹配：不再用官方试听 `importCloudSong`；改为 unlock 完整文件上传后 `cloud/match` 纠正原曲；拒绝过小试听文件
+- 🔧 服务端 auto-detect 上传后同样执行 match，与前端手动/批量路径一致

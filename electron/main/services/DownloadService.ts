@@ -6,6 +6,7 @@ import { ipcLog } from "../logger";
 import { useStore } from "../store";
 import { loadNativeModule } from "../utils/native-loader";
 import { getArtistNames } from "../utils/format";
+import { downloadAudioWithoutNative } from "./DownloadFallback";
 
 type toolModule = typeof import("@native/tools");
 const tools: toolModule = loadNativeModule("tools.node", "tools");
@@ -44,7 +45,11 @@ export class DownloadService {
       fileType: "mp3",
       path: app.getPath("downloads"),
     },
-  ): Promise<{ status: "success" | "skipped" | "error" | "cancelled"; message?: string }> {
+  ): Promise<{
+    status: "success" | "skipped" | "error" | "cancelled";
+    message?: string;
+    path?: string;
+  }> {
     try {
       // 获取窗口
       const win = BrowserWindow.fromWebContents(event.sender);
@@ -80,7 +85,7 @@ export class DownloadService {
       if (skipIfExist) {
         try {
           await access(finalFilePath);
-          return { status: "skipped", message: "文件已存在" };
+          return { status: "skipped", message: "文件已存在", path: finalFilePath };
         } catch {
           // 文件不存在，继续下载
         }
@@ -156,8 +161,8 @@ export class DownloadService {
           console.error("Error processing progress callback", e, "Args:", args);
         }
       };
-      // 检查工具模块
-      if (!tools) throw new Error("Native tools not loaded");
+      // Rust 未安装/原生模块缺失时保留基本下载能力，标签嵌入功能仍需原生模块
+      if (!tools) ipcLog.warn("[DownloadService] tools.node 不可用，将使用流式HTTP下载保底");
       // 获取配置
       const store = useStore();
       // 使用 threadCount（如果可用），否则回退到 store
@@ -170,22 +175,35 @@ export class DownloadService {
         finalUrl = finalUrl.replace(/^http:\/\//, "https://");
         ipcLog.info(`🔒 Upgraded download URL to HTTPS for HTTP/2 support: ${finalUrl}`);
       }
-      // 创建下载任务
-      const task = new tools.DownloadTask();
+      // 原生下载和JS保底下载都需要能取消，并且对同一歌曲维持活动任务记录
+      const controller = new AbortController();
+      const task = tools
+        ? new tools.DownloadTask()
+        : { cancel: () => controller.abort(new Error("cancelled")) };
       const downloadId = songData?.id || 0;
       this.activeDownloads.set(downloadId, task);
 
       try {
         // 下载到临时文件
-        await task.download(
-          finalUrl,
-          tempFilePath,
-          metadata,
-          threadCount,
-          referer,
-          onProgress,
-          enableHttp2,
-        );
+        if (tools) {
+          await (task as InstanceType<toolModule["DownloadTask"]>).download(
+            finalUrl,
+            tempFilePath,
+            metadata,
+            threadCount,
+            referer,
+            onProgress,
+            enableHttp2,
+          );
+        } else {
+          await downloadAudioWithoutNative(
+            finalUrl,
+            tempFilePath,
+            onProgress,
+            controller.signal,
+            referer,
+          );
+        }
         // 下载完成后重命名为最终文件名
         await rename(tempFilePath, finalFilePath);
       } catch (err) {
@@ -195,6 +213,7 @@ export class DownloadService {
         } catch {
           // 忽略清理错误
         }
+        if (controller.signal.aborted) throw new Error("cancelled");
         throw err;
       } finally {
         this.activeDownloads.delete(downloadId);
@@ -206,7 +225,11 @@ export class DownloadService {
         await writeFile(lrcPath, lyric, "utf-8");
       }
 
-      return { status: "success" };
+      return {
+        status: "success",
+        path: finalFilePath,
+        message: !tools && downloadMeta ? "原生模块未安装：音频已保存，内嵌标签未写入" : undefined,
+      };
     } catch (error: any) {
       ipcLog.error("❌ Error downloading file:", error);
       if ((error.message && error.message.includes("cancelled")) || error.code === "Cancelled") {

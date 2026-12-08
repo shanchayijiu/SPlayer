@@ -35,12 +35,14 @@ export const setCookies = (cookieValue: string) => {
     // 跳过空字符串
     const trimmedCookie = cookie.trim();
     if (!trimmedCookie) return;
-    const nameValuePair = trimmedCookie.split("=");
-    const name = nameValuePair[0]?.trim();
-    const value = nameValuePair[1]?.trim();
+    // 登录 Cookie 值可能包含 Base64 '=' 填充，不能 split 后只取第2段
+    const separator = trimmedCookie.indexOf("=");
+    if (separator <= 0) return;
+    const name = trimmedCookie.slice(0, separator).trim();
+    const value = trimmedCookie.slice(separator + 1).trim();
     // 跳过无效的cookie
     if (!name || !value) return;
-    console.info(`name: ${name}, value: ${value}`);
+    // MUSIC_U 等属于登录凭据，禁止把 Cookie 值写入控制台或日志
     // 设置 cookie
     document.cookie = `${name}=${value}; ${expires}; path=/`;
     // 保存 cookie

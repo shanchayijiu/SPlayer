@@ -1,10 +1,11 @@
 import { existsSync, createReadStream } from "fs";
-import { rename, stat, unlink } from "fs/promises";
+import { rename, stat, unlink, writeFile } from "fs/promises";
 import { createHash } from "crypto";
 import { cacheLog } from "../logger";
 import { useStore } from "../store";
 import { loadNativeModule } from "../utils/native-loader";
 import { CacheService } from "./CacheService";
+import { downloadFingerprintAudio } from "../../server/unblock/fingerprint";
 
 type toolModule = typeof import("@native/tools");
 const tools: toolModule = loadNativeModule("tools.node", "tools");
@@ -194,25 +195,19 @@ export class MusicCacheService {
 
       // 下载并写入
       try {
-        if (!tools) {
-          throw new Error("Native tools not loaded");
+        if (tools) {
+          // 原生 Rust 下载器可用时仍走已有实现
+          const store = useStore();
+          const enableHttp2 = store.get("enableDownloadHttp2", true) as boolean;
+          const task = new tools.DownloadTask();
+          await task.download(url, tempPath, null, 4, null, () => {}, enableHttp2);
+        } else {
+          // 开发机缺少 tools.node 时回退到已验证的受限 HTTP 下载器
+          // 不依赖 native tools、不会把下载失败的半成品写进正式缓存
+          const bytes = await downloadFingerprintAudio(url);
+          await writeFile(tempPath, bytes);
+          cacheLog.info(`[MusicCache] 使用 Node 下载回退：${key}，${bytes.length} bytes`);
         }
-
-        // 使用 Rust 下载器
-
-        const store = useStore();
-        const enableHttp2 = store.get("enableDownloadHttp2", true) as boolean;
-
-        const task = new tools.DownloadTask();
-        await task.download(
-          url,
-          tempPath,
-          null, // No metadata for cache
-          4, // Thread count
-          null, // Referer
-          () => {}, // No progress callback needed for cache currently
-          enableHttp2,
-        );
 
         // 检查临时文件是否存在
         if (!existsSync(tempPath)) throw new Error("下载失败：临时文件未创建");
@@ -244,10 +239,15 @@ export class MusicCacheService {
     // 记录此任务
     this.downloadingTasks.set(key, downloadPromise);
 
-    // 任务完成后（无论成功失败）从 Map 中移除
-    downloadPromise.finally(() => {
-      this.downloadingTasks.delete(key);
-    });
+    // 成功或失败均清理任务，避免 finally 产生未处理的 Promise 拒绝
+    void downloadPromise.then(
+      () => {
+        this.downloadingTasks.delete(key);
+      },
+      () => {
+        this.downloadingTasks.delete(key);
+      },
+    );
 
     return downloadPromise;
   }

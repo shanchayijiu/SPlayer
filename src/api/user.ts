@@ -119,6 +119,8 @@ export const userLike = (uid: number) => {
 export const scrobble = (id: number, sourceid?: number, time?: number) => {
   return request({
     url: "/scrobble",
+    // 听歌打卡为写操作，禁用网络异常自动重试避免重复计次
+    "axios-retry": { retries: 0 },
     params: {
       id,
       sourceid,

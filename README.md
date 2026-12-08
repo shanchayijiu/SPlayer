@@ -84,7 +84,8 @@
 - 📁 本地音乐标签编辑及封面修改
 - ➕ 新建歌单及歌单编辑
 - ❤️ 收藏 / 取消收藏歌单或歌手
-- ☁️ 云盘音乐上传
+- ☁️ 云盘音乐上传（支持批量上传付费歌曲到云盘）
+- ☁️ 自动检测并上传付费歌曲到云盘（Docker 部署支持服务端自动检测）
 - 📂 云盘内歌曲播放
 - 🔄 云盘内歌曲纠正
 - 🗑️ 云盘歌曲删除
@@ -175,8 +176,8 @@
 # 构建
 docker build -t splayer .
 
-# 运行
-docker run -d --name SPlayer -p 25884:25884 splayer
+# 运行（挂载数据卷以持久化配置）
+docker run -d --name SPlayer -p 25884:25884 -v ./data:/data splayer
 # 或使用 Docker Compose
 docker-compose up -d
 ```
@@ -191,11 +192,14 @@ docker pull imsyy/splayer:latest
 # 从 GitHub ghcr 拉取
 docker pull ghcr.io/imsyy/splayer:latest
 
-# 运行
-docker run -d --name SPlayer -p 25884:25884 imsyy/splayer:latest
+# 运行（挂载数据卷以持久化配置）
+docker run -d --name SPlayer -p 25884:25884 -v ./data:/data imsyy/splayer:latest
 ```
 
 以上步骤成功后，将会在本地 [localhost:25884](http://localhost:25884/) 启动，如需更换端口，请自行修改命令行中的第一个端口号
+
+> [!IMPORTANT]
+> 挂载 `/data` 目录可持久化自动检测配置和基线数据，容器重启后不会丢失。
 
 #### ⚙️ Vercel 部署
 

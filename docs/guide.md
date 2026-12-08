@@ -24,8 +24,8 @@
 # 构建镜像
 docker build -t splayer .
 
-# 运行容器
-docker run -d --name SPlayer -p 25884:25884 splayer
+# 运行容器（挂载数据卷以持久化自动检测配置）
+docker run -d --name SPlayer -p 25884:25884 -v /path/to/data:/data splayer
 
 # 或使用 Docker Compose
 docker-compose up -d
@@ -40,11 +40,37 @@ docker pull imsyy/splayer:latest
 # 从 GitHub Container Registry 拉取
 docker pull ghcr.io/imsyy/splayer:latest
 
-# 运行容器
-docker run -d --name SPlayer -p 25884:25884 imsyy/splayer:latest
+# 运行容器（挂载数据卷以持久化自动检测配置）
+docker run -d --name SPlayer -p 25884:25884 -v /path/to/data:/data imsyy/splayer:latest
 ```
 
 启动成功后访问 `http://localhost:25884`
+
+#### 数据卷说明
+
+| 挂载路径 | 说明 |
+| -------- | ---- |
+| `/data` | 配置和基线数据存储目录，包含 `auto-detect.json` |
+
+> [!IMPORTANT]
+> 如果需要使用自动检测功能，必须挂载 `/data` 目录，否则容器重启后配置和基线数据会丢失。
+
+#### 自动检测功能
+
+Docker 部署后可通过以下方式启用自动检测：
+
+1. **Web 界面**: 在设置页面的「服务端自动检测」模块中开启
+2. **API 调用**: `POST /api/auto-detect/config` 设置配置
+
+```bash
+# 启用自动检测并设置歌单（需携带 X-API-Key）
+curl -X POST http://localhost:25884/api/auto-detect/config \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-api-key" \
+  -d '{"enabled": true, "playlists": [123456], "cookie": "MUSIC_U=xxx;"}'
+```
+
+详见 [API 文档 - 自动检测 API](./api.md#自动检测-api-auto-detect-api)
 
 ### Vercel 部署
 

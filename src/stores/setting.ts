@@ -1,6 +1,7 @@
 import { TimeFormat } from "@/composables/useTimeFormat";
 import { SongUnlockServer } from "@/core/player/SongManager";
 import type { SongLevelType } from "@/types/main";
+import type { CloudUploadQuality } from "@/utils/cloudUploadQuality";
 import { defaultAMLLDbServer } from "@/utils/meta";
 import { defineStore } from "pinia";
 import { CURRENT_SETTING_SCHEMA_VERSION, settingMigrations } from "./migrations/settingMigrations";
@@ -172,6 +173,10 @@ export interface SettingState {
   useSongUnlock: boolean;
   /** 歌曲解锁音源 */
   songUnlockServer: { key: SongUnlockServer; enabled: boolean }[];
+  /** 手动上传云盘的最低真实音质，与播放器及自动上传互不干扰 */
+  cloudUploadQuality: CloudUploadQuality;
+  /** UnblockAPI 服务器地址 (web版本使用) */
+  unblockApiServer: string;
   /** 显示倒计时 */
   countDownShow: boolean;
   /** 显示歌词条 */
@@ -527,10 +532,15 @@ export const useSettingStore = defineStore("setting", {
     replayGainMode: "track",
     useSongUnlock: true,
     songUnlockServer: [
-      { key: SongUnlockServer.BODIAN, enabled: true },
+      { key: SongUnlockServer.SUYIN, enabled: true },
+      { key: SongUnlockServer.WZAPI, enabled: true },
+      { key: SongUnlockServer.ODYS, enabled: true },
+      { key: SongUnlockServer.BYFUNS, enabled: true },
+      { key: SongUnlockServer.JERRY, enabled: true },
       { key: SongUnlockServer.NETEASE, enabled: true },
-      { key: SongUnlockServer.KUWO, enabled: false },
     ],
+    cloudUploadQuality: "exhigh",
+    unblockApiServer: "",
     countDownShow: true,
     barLyricShow: true,
     timeFormat: "current-total",
@@ -550,7 +560,7 @@ export const useSettingStore = defineStore("setting", {
     showSpectrums: false,
     smtcOpen: true,
     playSongDemo: false,
-    scrobbleSong: false,
+    scrobbleSong: true,
     dynamicCover: false,
     lyricFontSizeMode: "adaptive",
     lyricFontSize: 46,
@@ -629,7 +639,7 @@ export const useSettingStore = defineStore("setting", {
     downloadLyricTranslation: true,
     downloadLyricRomaji: false,
     usePlaybackForDownload: false,
-    useUnlockForDownload: false,
+    useUnlockForDownload: true,
     downloadMakeYrc: false,
     downloadSaveAsAss: false,
     downloadLyricToTraditional: false,
@@ -788,6 +798,7 @@ export const useSettingStore = defineStore("setting", {
           const migration = settingMigrations[version];
           if (migration) {
             const migrationUpdates = migration(currentState);
+            Object.assign(currentState, migrationUpdates); // 连续升级必须基于上一版结果
             Object.assign(updates, migrationUpdates);
           }
         }

@@ -10,6 +10,7 @@ import { isElectron, isMac } from "@/utils/env";
 import { getPlayerInfoObj, getPlaySongData } from "@/utils/format";
 import { handleSongQuality, shuffleArray, sleep } from "@/utils/helper";
 import lastfmScrobbler from "@/utils/lastfmScrobbler";
+import neteaseScrobbler from "@/utils/neteaseScrobbler";
 import { DJ_MODE_KEYWORDS } from "@/utils/meta";
 import { calculateProgress } from "@/utils/time";
 import type { LyricLine } from "@applemusic-like-lyrics/lyric";
@@ -54,6 +55,8 @@ class PlayerController {
     url: string;
     quality: QualityType | undefined;
     source: AudioSourceType | undefined;
+    isUnlocked?: boolean;
+    isTrial?: boolean;
   } | null = null;
   /** 速率重置定时器 */
   private rateResetTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,6 +138,8 @@ class PlayerController {
       url: string;
       quality: QualityType | undefined;
       source: AudioSourceType | undefined;
+      isUnlocked?: boolean;
+      isTrial?: boolean;
     };
     analysis: AudioAnalysis | null;
     analysisKind: "none" | "head" | "full";
@@ -320,8 +325,13 @@ class PlayerController {
         initialRate = automixParams.initialRate;
       }
       if (requestToken !== this.currentRequestToken) return;
-      // 更新音质和音源信息
-      console.log(`🎧 [${playSongData.id}] 最终播放信息:`, audioSource);
+      // 更新音质和音源信息（不打印可能含签名URL/令牌的完整对象）
+      console.log(`🎧 [${playSongData.id}] 最终播放信息:`, {
+        source: audioSource.source,
+        quality: audioSource.quality,
+        isUnlocked: audioSource.isUnlocked,
+        isTrial: audioSource.isTrial,
+      });
       statusStore.songQuality = audioSource.quality;
       statusStore.audioSource = audioSource.source;
       // 执行底层播放
@@ -334,7 +344,7 @@ class PlayerController {
       );
       if (requestToken !== this.currentRequestToken) return;
       // 后置处理
-      await this.afterPlaySetup(playSongData);
+      await this.afterPlaySetup(playSongData, Boolean(audioSource.isTrial), autoPlay);
       statusStore.playLoading = false;
     } catch (error) {
       if (requestToken === this.currentRequestToken) {
@@ -368,7 +378,11 @@ class PlayerController {
         statusStore.playLoading = false;
         return;
       }
-      console.log(`🔄 [${playSongData.id}] 切换音质:`, audioSource);
+      console.log(`🔄 [${playSongData.id}] 切换音质:`, {
+        source: audioSource.source,
+        quality: audioSource.quality,
+        isTrial: audioSource.isTrial,
+      });
       // 更新音质和解锁状态
       statusStore.songQuality = audioSource.quality;
       statusStore.audioSource = audioSource.source;
@@ -406,7 +420,11 @@ class PlayerController {
         statusStore.playLoading = false;
         return;
       }
-      console.log(`🔄 [${playSongData.id}] 切换音频源:`, audioSource);
+      console.log(`🔄 [${playSongData.id}] 切换音频源:`, {
+        source: audioSource.source,
+        quality: audioSource.quality,
+        isTrial: audioSource.isTrial,
+      });
       // 更新状态
       statusStore.songQuality = audioSource.quality;
       statusStore.audioSource = audioSource.source;
@@ -578,10 +596,11 @@ class PlayerController {
    * 播放成功后的后续设置
    * @param song 歌曲
    */
-  public async afterPlaySetup(song: SongType) {
+  public async afterPlaySetup(song: SongType, isTrial: boolean = false, isPlaying?: boolean) {
     const dataStore = useDataStore();
     const musicStore = useMusicStore();
     const settingStore = useSettingStore();
+    const statusStore = useStatusStore();
     const songManager = useSongManager();
     // 记录播放历史 (非电台)
     if (song.type !== "radio") dataStore.setHistory(song);
@@ -597,6 +616,9 @@ class PlayerController {
 
     // 预载下一首
     if (settingStore.useNextPrefetch) songManager.prefetchNextSong();
+
+    // 网易云官方听歌打卡
+    neteaseScrobbler.startPlaying(song, isTrial, isPlaying ?? statusStore.playStatus);
 
     // Last.fm Scrobbler
     if (settingStore.lastfm.enabled && settingStore.isLastfmConfigured) {
@@ -700,8 +722,9 @@ class PlayerController {
       // 只有真正播放了才重置重试计数
       if (this.retryInfo.count > 0) this.retryInfo.count = 0;
       // 注意：failSkipCount 的重置移至 onTimeUpdate，确保有实际进度
-      // Last.fm Scrobbler
+      // Last.fm 与网易云听歌打卡恢复计时
       lastfmScrobbler.resume();
+      neteaseScrobbler.resume();
       // IPC 通知
       playerIpc.sendPlayStatus(true);
       playerIpc.sendTaskbarState({ isPlaying: true });
@@ -721,6 +744,7 @@ class PlayerController {
       playerIpc.sendTaskbarMode("paused");
       playerIpc.sendTaskbarProgress(statusStore.progress);
       lastfmScrobbler.pause();
+      neteaseScrobbler.pause();
       console.log(`⏸️ [${musicStore.playSong?.id}] 歌曲暂停`);
     });
     // 拖动进度条
@@ -733,6 +757,7 @@ class PlayerController {
       useAutomixManager().resetAutomixScheduling("IDLE");
       console.log(`⏹️ [${musicStore.playSong?.id}] 歌曲结束`);
       lastfmScrobbler.stop();
+      neteaseScrobbler.stop(true);
       // 检查定时关闭
       if (this.checkAutoClose()) return;
       // 自动播放下一首
@@ -1227,8 +1252,10 @@ class PlayerController {
     const statusStore = useStatusStore();
     const musicStore = useMusicStore();
     const audioManager = useAudioManager();
-    // 重置状态
+    // 重置状态并结算/清理打卡会话
     audioManager.stop();
+    lastfmScrobbler.stop();
+    neteaseScrobbler.stop(false);
     statusStore.resetPlayStatus();
     musicStore.resetMusicData();
     // 清空播放列表

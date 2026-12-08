@@ -351,6 +351,17 @@ export const usePlaySettings = (): SettingConfig => {
             }),
           },
           {
+            key: "scrobbleSong",
+            label: "网易云听歌打卡",
+            type: "switch",
+            description:
+              "听满单曲一半时长（至少 30 秒）后同步播放记录至网易云官方，计入每周排行与听歌次数",
+            value: computed({
+              get: () => settingStore.scrobbleSong,
+              set: (v) => (settingStore.scrobbleSong = v),
+            }),
+          },
+          {
             key: "memoryLastSeek",
             label: "记忆上次播放位置",
             type: "switch",
@@ -669,7 +680,6 @@ export const usePlaySettings = (): SettingConfig => {
       {
         title: "音乐解锁",
         tags: [{ text: "Beta", type: "warning" }],
-        show: isElectron,
         items: [
           {
             key: "useSongUnlock",
@@ -689,6 +699,21 @@ export const usePlaySettings = (): SettingConfig => {
             buttonLabel: "配置",
             action: openSongUnlockManager,
             disabled: computed(() => !settingStore.useSongUnlock),
+          },
+          {
+            key: "unblockApiServer",
+            label: "UnblockAPI 服务器地址",
+            type: "text-input",
+            description:
+              "Web版本默认使用同域名下的 /api/unblock 地址。如需使用其他服务器，请填写完整地址",
+            value: computed({
+              get: () => settingStore.unblockApiServer,
+              set: (v) => (settingStore.unblockApiServer = v),
+            }),
+            componentProps: {
+              placeholder: "留空则使用默认地址 /api/unblock",
+            },
+            show: !isElectron,
           },
         ],
       },

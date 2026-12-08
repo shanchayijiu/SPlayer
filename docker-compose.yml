@@ -13,6 +13,8 @@ services:
     restart: always
     environment:
       # 所有变量都不是必填项
+      # 服务端自动检测接口密钥（建议公网/NAS部署时配置，前端设置页和 Muse 需使用同一密钥）
+      # - AUTO_DETECT_API_KEY=your-secret-api-key
       # 网易云服务端 IP, 可在宿主机通过 ping music.163.com 获得
       - NETEASE_SERVER_IP=220.197.30.65
       # UnblockNeteaseMusic 使用的音源, 支持列表见 https://github.com/UnblockNeteaseMusic/server?tab=readme-ov-file#%E9%9F%B3%E6%BA%90%E6%B8%85%E5%8D%95

@@ -1,0 +1,145 @@
+diff --git a/module/cloud.js b/module/cloud.js
+index f3c93c8..73deafc 100644
+--- a/module/cloud.js
++++ b/module/cloud.js
+@@ -19,7 +19,7 @@ module.exports = async (query, request) => {
+   )
+   const ext = getFileExtension(query.songFile.name)
+   const filename = sanitizeFilename(query.songFile.name)
+-  const bitrate = 999000
++  let bitrate = 999000
+ 
+   if (!query.songFile) {
+     return Promise.reject({
+@@ -38,6 +38,30 @@ module.exports = async (query, request) => {
+   query.songFile.md5 = fileMd5
+   query.songFile.size = fileSize
+ 
++  // 仅手动上传使用文件实际码率，其他上传保持原流程
++  let manualMetadata
++  if (query.manualUpload === '1') {
++    try {
++      manualMetadata = useTemp
++        ? await mm.parseFile(query.songFile.tempFilePath)
++        : await mm.parseBuffer(query.songFile.data, query.songFile.mimetype, {
++            duration: true,
++            skipCovers: true,
++          })
++      const measuredBitrate = Number(manualMetadata.format.bitrate)
++      const duration = Number(manualMetadata.format.duration)
++      bitrate = Math.round(
++        measuredBitrate > 0 ? measuredBitrate : (fileSize * 8) / duration,
++      )
++      if (!Number.isFinite(bitrate) || bitrate <= 0) throw new Error('invalid bitrate')
++    } catch {
++      return Promise.reject({
++        status: 400,
++        body: { code: 400, msg: '手动上传音频实际码率无法确认' },
++      })
++    }
++  }
++
+   try {
+     const res = await request(
+       `/api/cloud/upload/check`,
+@@ -58,7 +82,9 @@ module.exports = async (query, request) => {
+ 
+     try {
+       let metadata
+-      if (useTemp) {
++      if (manualMetadata) {
++        metadata = manualMetadata
++      } else if (useTemp) {
+         metadata = await mm.parseFile(query.songFile.tempFilePath)
+       } else {
+         metadata = await mm.parseBuffer(
+@@ -89,7 +115,7 @@ module.exports = async (query, request) => {
+     )
+ 
+     if (!tokenRes.body.result || !tokenRes.body.result.resourceId) {
+-      logger.error('Token分配失败:', tokenRes.body)
++      logger.error('Token分配失败:', tokenRes.body?.code)
+       return Promise.reject({
+         status: 500,
+         body: {
+@@ -106,7 +132,7 @@ module.exports = async (query, request) => {
+         const uploadInfo = await uploadPlugin(query, request)
+         logger.info('上传完成:', uploadInfo?.body?.result?.resourceId)
+       } catch (uploadError) {
+-        logger.error('上传失败:', uploadError)
++        logger.error('上传失败:', { status: uploadError?.status, code: uploadError?.body?.code })
+         return Promise.reject(uploadError)
+       }
+     } else {
+@@ -129,7 +155,7 @@ module.exports = async (query, request) => {
+     )
+ 
+     if (res2.body.code !== 200) {
+-      logger.error('云盘信息上传失败:', res2.body)
++      logger.error('云盘信息上传失败:', res2.body?.code)
+       return Promise.reject({
+         status: res2.status || 500,
+         body: {
+diff --git a/plugins/songUpload.js b/plugins/songUpload.js
+index 379c6a0..805523b 100644
+--- a/plugins/songUpload.js
++++ b/plugins/songUpload.js
+@@ -27,7 +27,7 @@ module.exports = async (query, request) => {
+   )
+ 
+   if (!tokenRes.body.result || !tokenRes.body.result.objectKey) {
+-    logger.error('Token分配失败:', tokenRes.body)
++    logger.error('Token分配失败:', tokenRes.body?.code)
+     throw {
+       status: 500,
+       body: {
+@@ -49,7 +49,7 @@ module.exports = async (query, request) => {
+       })
+     ).data
+   } catch (error) {
+-    logger.error('LBS获取失败:', error.message)
++    logger.error('LBS获取失败:', error.code || 'network-error')
+     throw {
+       status: 500,
+       body: {
+@@ -61,7 +61,7 @@ module.exports = async (query, request) => {
+   }
+ 
+   if (!lbs || !lbs.upload || !lbs.upload[0]) {
+-    logger.error('无效的LBS响应:', lbs)
++    logger.error('无效的LBS响应')
+     throw {
+       status: 500,
+       body: {
+@@ -91,8 +91,8 @@ module.exports = async (query, request) => {
+   } catch (error) {
+     logger.error('上传失败:', {
+       status: error.response?.status,
+-      data: error.response?.data,
+-      message: error.message,
++      code: error.response?.data?.code,
++      message: error.code || 'upload-error',
+     })
+     throw {
+       status: error.response?.status || 500,
+diff --git a/util/request.js b/util/request.js
+index c697fea..4e1b184 100644
+--- a/util/request.js
++++ b/util/request.js
+@@ -433,14 +433,14 @@ const createRequest = (uri, data, options) => {
+         if (answer.status === 200) {
+           resolve(answer)
+         } else {
+-          console.log('[ERR]', answer)
++          console.log('[ERR]', { status: answer.status, code: answer.body?.code })
+           reject(answer)
+         }
+       })
+       .catch((err) => {
+         answer.status = 502
+         answer.body = { code: 502, msg: err.message || err }
+-        console.log('[ERR]', answer)
++        console.log('[ERR]', { status: answer.status, code: answer.body?.code })
+         reject(answer)
+       })
+   })

@@ -39,6 +39,19 @@
         </n-popover>
       </n-flex>
       <n-flex class="menu">
+        <!-- 批量上传云盘 -->
+        <n-button
+          :disabled="!checkCount || isLocal"
+          type="primary"
+          strong
+          secondary
+          @click="handleBatchCloudImportClick"
+        >
+          <template #icon>
+            <SvgIcon name="Cloud" />
+          </template>
+          上传云盘
+        </n-button>
         <!-- 批量下载 -->
         <n-button
           v-if="statusStore.isDeveloperMode"
@@ -116,9 +129,11 @@ import { deleteSongs } from "@/utils/auth";
 import { NInput, NInputNumber, NButton, NText, NFlex } from "naive-ui";
 import { useLocalStore, useStatusStore } from "@/stores";
 import { openDownloadSongs } from "@/utils/modal";
+import { useSongMenu } from "@/composables/useSongMenu";
 
 const localStore = useLocalStore();
 const statusStore = useStatusStore();
+const { batchImportSongsToCloud } = useSongMenu();
 
 interface DataType {
   key?: number;
@@ -302,6 +317,15 @@ const handleDeleteLocalSongs = () => {
       return true;
     },
   });
+};
+
+// 批量上传云盘处理
+const handleBatchCloudImportClick = () => {
+  if (checkSongData.value.length === 0) {
+    window.$message.warning("请选择要上传的歌曲");
+    return;
+  }
+  batchImportSongsToCloud(checkSongData.value);
 };
 
 // 批量下载处理

@@ -6,7 +6,7 @@ import type { SettingState } from "../setting";
 /**
  * 当前设置 Schema 版本号
  */
-export const CURRENT_SETTING_SCHEMA_VERSION = 12;
+export const CURRENT_SETTING_SCHEMA_VERSION = 18;
 
 /**
  * 迁移函数类型
@@ -196,6 +196,75 @@ export const settingMigrations: Record<number, MigrationFunction> = {
     if (!Array.isArray(servers)) return {};
     return {
       songUnlockServer: servers.filter((s) => (s.key as string) !== "gequbao"),
+    };
+  },
+  13: (state) => {
+    // 旧用户保留已设音源启用状态和排序，只追加新的经实测音源
+    const existing = Array.isArray(state.songUnlockServer) ? [...state.songUnlockServer] : [];
+    if (existing.some((item) => item.key === SongUnlockServer.SUYIN)) return {};
+    const bodianIndex = existing.findIndex((item) => item.key === SongUnlockServer.BODIAN);
+    existing.splice(bodianIndex >= 0 ? bodianIndex + 1 : existing.length, 0, {
+      key: SongUnlockServer.SUYIN,
+      enabled: true,
+    });
+    return { songUnlockServer: existing };
+  },
+  14: (state) => {
+    // 备用解析源需真实声纹验证，保留用户自定义开关/次序
+    const existing = Array.isArray(state.songUnlockServer) ? [...state.songUnlockServer] : [];
+    if (existing.some((item) => item.key === SongUnlockServer.JERRY)) return {};
+    const sourceIndex = existing.findIndex((item) => item.key === SongUnlockServer.SUYIN);
+    existing.splice(sourceIndex >= 0 ? sourceIndex + 1 : existing.length, 0, {
+      key: SongUnlockServer.JERRY,
+      enabled: true,
+    });
+    return { songUnlockServer: existing };
+  },
+  15: (state) => {
+    const existing = Array.isArray(state.songUnlockServer) ? [...state.songUnlockServer] : [];
+    if (existing.some((item) => item.key === SongUnlockServer.WZAPI)) return {};
+    const index = existing.findIndex((item) => item.key === SongUnlockServer.SUYIN);
+    existing.splice(index >= 0 ? index + 1 : existing.length, 0, {
+      key: SongUnlockServer.WZAPI,
+      enabled: true,
+    });
+    return { songUnlockServer: existing };
+  },
+  16: (state) => {
+    // 只从用户设置中移除四条实测均不可用的旧来源；保留剩余开关/排序
+    const obsolete = new Set([
+      SongUnlockServer.KUGOU,
+      SongUnlockServer.KUWO,
+      SongUnlockServer.QQ,
+      SongUnlockServer.MIGU,
+    ]);
+    const servers = Array.isArray(state.songUnlockServer)
+      ? state.songUnlockServer.filter((item) => !obsolete.has(item.key))
+      : [];
+    for (const source of [SongUnlockServer.ODYS, SongUnlockServer.BYFUNS]) {
+      if (servers.some((item) => item.key === source)) continue;
+      const previous =
+        source === SongUnlockServer.BYFUNS ? SongUnlockServer.ODYS : SongUnlockServer.WZAPI;
+      const index = servers.findIndex((item) => item.key === previous);
+      servers.splice(index < 0 ? servers.length : index + 1, 0, {
+        key: source,
+        enabled: true,
+      });
+    }
+    return { songUnlockServer: servers, cloudUploadQuality: state.cloudUploadQuality || "exhigh" };
+  },
+  17: (state) => {
+    // 波点在代表性完整曲目与付费标记曲目共4次实测均未提供有效音源，
+    // 保留桌面API兼容旧调用，但从用户自动解锁候选列表移除，减少无效等待。
+    const servers = Array.isArray(state.songUnlockServer) ? state.songUnlockServer : [];
+    return {
+      songUnlockServer: servers.filter((item) => item.key !== SongUnlockServer.BODIAN),
+    };
+  },
+  18: () => {
+    // 此前网易云听歌打卡未接入且默认关闭，升级后默认开启以同步官方播放记录
+    return {
+      scrobbleSong: true,
     };
   },
 };

@@ -1,5 +1,6 @@
 import type { SongMatchInfo, SongUrlResult } from "./unblock";
-import { isSongMatch } from "./match";
+import { normalizeName, normalizeSongApostrophes } from "./match";
+import { verifyRemoteAudioFingerprint } from "./verify";
 import { serverLog } from "../../main/logger";
 import { createHash } from "crypto";
 import axios from "axios";
@@ -61,44 +62,43 @@ const generateSign = (str: string) => {
  * @param match 原曲匹配信息
  * @returns 歌曲 ID 或 null
  */
-const search = async (match: SongMatchInfo): Promise<string | null> => {
+const search = async (
+  match: SongMatchInfo,
+  keywordText: string = match.keyword,
+): Promise<Array<ReturnType<typeof format>>> => {
   try {
-    const keyword = encodeURIComponent(match.keyword.replace(" - ", " "));
+    const keyword = encodeURIComponent(normalizeSongApostrophes(keywordText).replace(" - ", " "));
     const url =
       "http://search.kuwo.cn/r.s?&correct=1&vipver=1&stype=comprehensive&encoding=utf8" +
       "&rformat=json&mobi=1&show_copyright_off=1&searchapi=6&all=" +
       keyword;
-    const result = await axios.get(url);
-    if (
-      !result.data ||
-      result.data.content.length < 2 ||
-      !result.data.content[1].musicpage ||
-      result.data.content[1].musicpage.abslist.length < 1
-    ) {
-      return null;
-    }
-    // 遍历搜索结果，找歌名和艺术家匹配的项
-    const list = result.data.content[1].musicpage.abslist.map(format);
-    for (const item of list) {
-      if (!item?.id) continue;
-      const artistStr = item.artists?.map((a: any) => a.name).join("&") || "";
-      if (isSongMatch(item.name || "", artistStr, match)) {
-        return item.id;
-      }
-    }
-    serverLog.warn(`⚠️ Bodian 搜索结果均不匹配原曲: "${match.songName}"`);
-    return null;
+    const result = await axios.get(url, { timeout: 15000, signal: match.signal });
+    const found = result.data?.content?.[1]?.musicpage?.abslist;
+    if (!Array.isArray(found)) return [];
+
+    const targetName = normalizeName(match.songName);
+    const rank = (name: string) => {
+      const normalized = normalizeName(name);
+      return normalized === targetName ? 0 : normalized.includes(targetName) ? 1 : 2;
+    };
+    return found
+      .map(format)
+      .filter((song: ReturnType<typeof format>) => !!song.id)
+      .sort(
+        (a: ReturnType<typeof format>, b: ReturnType<typeof format>) =>
+          rank(a.name) - rank(b.name) ||
+          Math.abs(a.duration - match.durationMs) - Math.abs(b.duration - match.durationMs),
+      )
+      .slice(0, 8);
   } catch (error) {
     serverLog.error("❌ Get BodianSongId Error:", error);
-    return null;
+    return [];
   }
-};
-
-/**
+}; /**
  * 发送广告免费请求
  * @returns 包含广告免费响应的 Promise
  */
-const sendAdFreeRequest = () => {
+const sendAdFreeRequest = async () => {
   try {
     const adurl =
       "http://bd-api.kuwo.cn/api/service/advert/watch?uid=-1&token=&timestamp=1724306124436&sign=15a676d66285117ad714e8c8371691da";
@@ -120,10 +120,9 @@ const sendAdFreeRequest = () => {
       musicId: 0,
       adToken: "",
     });
-    return axios.post(adurl, data, { headers });
+    await axios.post(adurl, data, { headers, timeout: 8000 });
   } catch (error) {
-    serverLog.error("❌ Get Bodian Ad Free Error:", error);
-    return null;
+    serverLog.warn(`[Unlock] 波点广告状态请求失败，继续获取播放音源：${String(error)}`);
   }
 };
 
@@ -135,9 +134,9 @@ const sendAdFreeRequest = () => {
 const getBodianSongUrl = async (match: SongMatchInfo): Promise<SongUrlResult> => {
   try {
     if (!match.keyword) return { code: 404, url: null };
-    const songId = await search(match);
-    if (!songId) return { code: 404, url: null };
-    // 请求地址
+    const initial = await search(match);
+    if (!initial.length) return { code: 404, url: null };
+
     const headers = {
       "user-agent": "Dart/2.19 (dart:io)",
       plat: "ar",
@@ -147,17 +146,52 @@ const getBodianSongUrl = async (match: SongMatchInfo): Promise<SongUrlResult> =>
       host: "bd-api.kuwo.cn",
       "X-Forwarded-For": "1.0.1.114",
     };
-    let audioUrl = `http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=${"320kmp3"}&musicId=${songId}`;
-    // 生成签名
-    audioUrl = generateSign(audioUrl);
-    // 获取广告
     await sendAdFreeRequest();
-    // 获取歌曲地址
-    const result = await axios.get(audioUrl, { headers });
-    if (typeof result.data === "object") {
-      const urlMatch = result.data.data.audioUrl;
-      serverLog.log("🔗 BodianSong URL:", urlMatch);
-      return { code: 200, url: urlMatch };
+    const tried = new Set<string>();
+    const verifyCandidates = async (candidates: typeof initial) => {
+      for (const item of candidates) {
+        if (match.signal?.aborted) return null;
+        if (tried.has(item.id) || tried.size >= 14) continue;
+        tried.add(item.id);
+        try {
+          let audioUrl = `http://bd-api.kuwo.cn/api/play/music/v2/audioUrl?&br=320kmp3&musicId=${item.id}`;
+          audioUrl = generateSign(audioUrl);
+          const result = await axios.get(audioUrl, {
+            headers,
+            timeout: 15000,
+            signal: match.signal,
+          });
+          const url = result.data?.data?.audioUrl;
+          if (!url) continue;
+          const checked = await verifyRemoteAudioFingerprint(url, {
+            ...match,
+            candidateMeta: {
+              title: item.name,
+              artist: item.artists.map((artist: { name: string }) => artist.name).join(" / "),
+            },
+          });
+          if (checked.code === 200) return checked;
+        } catch (error) {
+          serverLog.warn(`[Unlock] 波点候选 ${item.id} 获取失败：${String(error)}`);
+        }
+      }
+      return null;
+    };
+
+    // 先验证原搜索结果；候选中出现异文艺人名时，继续用该名称搜索遗漏版本
+    const first = await verifyCandidates(initial);
+    if (first) return first;
+    const alternateArtists = [
+      ...new Set(
+        initial
+          .filter((item) => normalizeName(item.name) === normalizeName(match.songName))
+          .flatMap((item) => item.artists.map((artist: { name: string }) => artist.name)),
+      ),
+    ].filter((artist) => artist.toLowerCase() !== match.artist.toLowerCase());
+    for (const artist of alternateArtists.slice(0, 2)) {
+      const extra = await search(match, `${match.songName} ${artist}`);
+      const verified = await verifyCandidates(extra);
+      if (verified) return verified;
     }
     return { code: 404, url: null };
   } catch (error) {

@@ -31,8 +31,16 @@ server.interceptors.request.use(
     if (!request.params) request.params = {};
     // Cookie
     if (!request.params.noCookie && (isLogin() || getCookie("MUSIC_U") !== null)) {
-      const cookie = `MUSIC_U=${getCookie("MUSIC_U")};os=pc;`;
-      request.params.cookie = cookie;
+      const cookieKeys = ["MUSIC_U", "__csrf", "NMTID"];
+      const cookie = cookieKeys
+        .map((key) => {
+          const value = getCookie(key);
+          return value ? `${key}=${value}` : "";
+        })
+        .filter(Boolean)
+        .concat("os=pc")
+        .join(";");
+      request.params.cookie = `${cookie};`;
     }
     // 自定义 realIP
     if (settingStore.useRealIP) {
@@ -54,7 +62,8 @@ server.interceptors.request.use(
     return request;
   },
   (error: AxiosError) => {
-    console.error("请求发送失败：", error);
+    // AxiosError.config 可能包含 MUSIC_U 等登录参数，不能打印完整异常对象
+    console.error("请求发送失败：", error.code || "REQUEST_FAILED");
     return Promise.reject(error);
   },
 );
@@ -63,6 +72,8 @@ server.interceptors.request.use(
 server.interceptors.response.use(
   (response: AxiosResponse) => response,
   (error: AxiosError) => {
+    // 多音源首胜后的主动取消不是网络故障：不弹窗、不自动重试、不打印签名URL。
+    if (error.code === "ERR_CANCELED") return Promise.reject(error);
     // 超时/网络错误
     if (
       error.code === "ECONNABORTED" ||
@@ -70,7 +81,16 @@ server.interceptors.response.use(
       error.message.includes("Network Error")
     ) {
       window.$message?.warning("网络请求超时，请检查网络连接");
-      // 返回 null 而非 reject，业务代码需要检查返回值
+      // 云盘匹配和删除虽使用 GET 也会修改账号内容，断网不能当作空响应
+      const requestUrl = error.config?.url || "";
+      if (
+        ["/cloud/match", "/user/cloud/del"].includes(requestUrl) ||
+        (error.config?.method?.toLowerCase() === "post" &&
+          ["/cloud", "/cloud/import"].includes(requestUrl))
+      ) {
+        return Promise.reject(error);
+      }
+      // 其他普通请求保留原来的空响应容错逻辑
       return Promise.resolve({ data: null });
     }
 
