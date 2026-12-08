@@ -3,8 +3,10 @@ FROM node:22-alpine AS builder
 
 # install git and pnpm (rewrite github ssh urls to https for container build)
 RUN apk add --no-cache git \
-    && git config --global url."https://github.com/".insteadOf "git@github.com:" \
-    && git config --global url."https://github.com/".insteadOf "ssh://git@github.com/" \
+    && git config --system --add url."https://github.com/".insteadOf "git@github.com:" \
+    && git config --system --add url."https://github.com/".insteadOf "ssh://git@github.com/" \
+    && git config --global --add url."https://github.com/".insteadOf "git@github.com:" \
+    && git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/" \
     && npm install -g pnpm@10.28.1
 
 WORKDIR /app
