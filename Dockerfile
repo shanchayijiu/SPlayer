@@ -1,8 +1,8 @@
 # build
 FROM node:22-alpine AS builder
 
-# install pnpm
-RUN npm install -g pnpm@10.28.1
+# install git and pnpm
+RUN apk add --no-cache git && npm install -g pnpm@10.28.1
 
 WORKDIR /app
 
