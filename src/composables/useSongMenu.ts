@@ -271,10 +271,9 @@ export const useSongMenu = () => {
       audioBytes = new Uint8Array(bytes as ArrayBuffer | ArrayLike<number>);
     } else {
       let response: Response | null = null;
+      const customBase = (settingStore.unblockApiServer || "").trim().replace(/\/+$/, "");
+      const streamBase = customBase || "/api/unblock";
       if (unlock.verifiedAudioToken && unlock.verifiedSha256) {
-        const settingStore = useSettingStore();
-        const customBase = (settingStore.unblockApiServer || "").trim().replace(/\/+$/, "");
-        const streamBase = customBase || "/api/unblock";
         const tokenParams = new URLSearchParams({
           token: unlock.verifiedAudioToken,
           songId: String(song.id),
@@ -286,7 +285,15 @@ export const useSongMenu = () => {
         if (cachedRes?.ok) response = cachedRes;
       }
       if (!response) {
-        response = await fetch(unlock.url);
+        // Web 端 fetch 读取音频字节必须经流代理；若已是 stream 代理地址则避免双重套娃
+        const alreadyProxied =
+          unlock.url.startsWith(`${streamBase}/stream?`) ||
+          unlock.url.startsWith("/api/unblock/stream?");
+        const fetchUrl =
+          !alreadyProxied && /^https?:\/\//i.test(unlock.url)
+            ? `${streamBase}/stream?url=${encodeURIComponent(unlock.url)}`
+            : unlock.url;
+        response = await fetch(fetchUrl);
       }
       if (!response.ok) throw new Error("下载解锁文件失败");
       audioBytes = new Uint8Array(await response.arrayBuffer());

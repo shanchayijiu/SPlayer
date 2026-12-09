@@ -189,8 +189,49 @@ class SongManager {
     }
   };
 
+  /** 当前 Web 环境是否需要走 WebAudio 音频图谱（频谱、EQ 或流体背景低频律动） */
+  private needsWebAudio(): boolean {
+    const settingStore = useSettingStore();
+    const statusStore = useStatusStore();
+    return Boolean(
+      settingStore.showSpectrums ||
+        statusStore.eqEnabled ||
+        (settingStore.playerBackgroundLowFreqVolume &&
+          settingStore.playerBackgroundType === "animation"),
+    );
+  }
+
   /**
-   * 为 Web 端构造音频流代理地址，避免官方 CDN / 第三方源缺少 CORS 头或 Mixed Content 导致播放失败
+   * 判断 Web 端是否可直接走网易云国内 HTTPS CDN 直连，避免经过海外部署节点中转导致卡顿
+   * 仅当无需 WebAudio 跨域解码且目标为 *.music.126.net 时直连
+   */
+  private resolveWebPlayUrl(
+    rawUrl: string,
+    allowCustomServer: boolean = false,
+    forceProxy: boolean = false,
+  ): string {
+    if (!rawUrl || rawUrl.startsWith("blob:") || rawUrl.startsWith("data:")) {
+      return rawUrl;
+    }
+    if (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) {
+      return rawUrl;
+    }
+    const normalized = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
+    if (!forceProxy && !this.needsWebAudio()) {
+      try {
+        const parsed = new URL(normalized);
+        if (/(^|\.)music\.126\.net$/i.test(parsed.hostname)) {
+          return normalized.replace(/^http:/i, "https:");
+        }
+      } catch {
+        // URL 异常时交由下方代理逻辑处理
+      }
+    }
+    return this.buildWebStreamProxyUrl(normalized, allowCustomServer);
+  }
+
+  /**
+   * 为 Web 端构造音频流代理地址，避免第三方源缺少 CORS 头或 Mixed Content 导致播放失败
    * 官方免费歌、云盘和电台强制走同源 /api/unblock/stream，不绑定外部自定义 unblockApiServer
    */
   private buildWebStreamProxyUrl(rawUrl: string, allowCustomServer: boolean = false): string {
@@ -254,10 +295,10 @@ class SongManager {
     if (!songData || !songData?.url) return { id, url: undefined };
     // 是否仅能试听
     const isTrial = songData?.freeTrialInfo != null;
-    // 返回歌曲地址：Web 端统一经同源 /api/unblock/stream 代理，避免网易云 CDN 缺少 CORS 头导致 WebAudio 播放失败
+    // 返回歌曲地址：Web 端优先直连国内网易云 HTTPS CDN，必要时（开启频谱/EQ 或非 126.net）走同源代理
     const normalizedUrl = isElectron
       ? songData.url
-      : this.buildWebStreamProxyUrl(songData.url, false);
+      : this.resolveWebPlayUrl(songData.url, false, false);
     // 若为试听且未开启试听播放，则将 url 置为空，仅标记为试听
     const finalUrl = isTrial && !settingStore.playSongDemo ? null : normalizedUrl;
 
@@ -395,7 +436,10 @@ class SongManager {
     const rawUrl = verified.result.url;
     let quality = QualityType.HQ;
     if (rawUrl.includes(".flac") || rawUrl.includes(".wav")) quality = QualityType.SQ;
-    const playUrl = !isElectron ? this.buildWebStreamProxyUrl(rawUrl, true) : rawUrl;
+    // 上传模式（含 preferredQuality）需浏览器 fetch 读取音频字节，强制走代理避免 CORS；普通播放可直连 126.net
+    const playUrl = !isElectron
+      ? this.resolveWebPlayUrl(rawUrl, true, Boolean(preferredQuality))
+      : rawUrl;
     console.info(`[Unlock] ${songId} 通过音源 ${verified.server} 的声音指纹验证`);
     return {
       id: songId,
@@ -615,7 +659,15 @@ class SongManager {
       const cachedSource = this.nextPrefetch;
       this.nextPrefetch = undefined;
       // 同一歌曲可能在其他上下文预载过第三方：非付费歌只能复用官方预载
-      if (cachedSource.source === "official" || (isPaidSong && settingStore.useSongUnlock)) {
+      // 若用户中途开启了 WebAudio 特效，丢弃先前预载的直连 CDN 地址以便改走同源代理
+      const staleDirectForWebAudio =
+        !isElectron &&
+        this.needsWebAudio() &&
+        Boolean(cachedSource.url && /^https?:\/\/[^/]*music\.126\.net\//i.test(cachedSource.url));
+      if (
+        !staleDirectForWebAudio &&
+        (cachedSource.source === "official" || (isPaidSong && settingStore.useSongUnlock))
+      ) {
         console.log(`🚀 [${songId}] 使用预加载缓存播放`);
         return cachedSource;
       }
