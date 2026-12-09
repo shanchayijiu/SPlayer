@@ -19,11 +19,12 @@ RUN pnpm install --frozen-lockfile --ignore-scripts
 
 COPY . .
 
-# add .env.example to .env
-RUN [ ! -e ".env" ] && cp .env.example .env || true
+# 始终基于 .env.example 生成构建期配置，防止宿主机运行期 .env 覆盖 VITE_API_URL
+RUN cp .env.example .env
 
 # skip native build for web deployment
 ENV SKIP_NATIVE_BUILD=true
+ENV VITE_API_URL=/api/netease
 RUN npx electron-vite build
 # 将 pnpm 链接解析为真实目录，确保运行镜像能独立加载 WASM
 RUN cp -LR node_modules/rusty-chromaprint-wasm /fingerprint-package
