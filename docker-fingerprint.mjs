@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { readFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import { createRequire } from "node:module";
 import { BlockList, isIP } from "node:net";
 import { tmpdir } from "node:os";
@@ -73,8 +75,11 @@ for (const [addr, prefix] of [
   ["::", 96],
   ["::", 128],
   ["::1", 128],
+  ["::ffff:0:0", 96],
+  ["100::", 64],
   ["fc00::", 7],
   ["fe80::", 10],
+  ["fec0::", 10],
   ["ff00::", 8],
   ["2001::", 32],
   ["2001:2::", 48],
@@ -92,23 +97,46 @@ const isPublicAddress = (value) => {
   return family !== 0 && !audioBlocklist.check(addr, family === 4 ? "ipv4" : "ipv6");
 };
 
-/** 校验上游协议与公网解析地址，禁止把音源接口变成私网读取代理 */
-export const checkPublicAudioUrl = async (url) => {
-  const parsed = new URL(url);
+/** 校验上游协议与公网解析地址，返回钉扎公网 IP 列表以阻断 DNS Rebinding */
+export const resolvePublicAudioUrl = async (url) => {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("无效的音源地址");
+  }
   const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("音源协议无效");
   if (host === "localhost" || host.endsWith(".localhost")) {
     throw new Error("禁止读取本地网络");
   }
-  if (isIP(host)) {
+  const hostFamily = isIP(host);
+  if (hostFamily) {
     if (!isPublicAddress(host)) throw new Error("禁止读取本地网络");
-    return parsed;
+    return { parsed, addresses: [{ address: host, family: hostFamily }] };
   }
   const resolved = await dnsLookup(host, { all: true });
   if (!resolved.length || resolved.some((item) => !isPublicAddress(item.address))) {
     throw new Error("禁止读取本地网络");
   }
-  return parsed;
+  return { parsed, addresses: resolved };
+};
+
+export const checkPublicAudioUrl = async (url) => (await resolvePublicAudioUrl(url)).parsed;
+
+/** 创建钉扎到已校验公网 IP 的自定义 lookup，杜绝建连时二次解析私网 */
+export const createPinnedLookup = (addresses) => (_hostname, options, callback) => {
+  const cb = typeof options === "function" ? options : callback;
+  const opts = typeof options === "object" && options ? options : {};
+  const list = opts.family
+    ? addresses.filter((item) => item.family === opts.family)
+    : addresses;
+  const chosen = list.length ? list : addresses;
+  if (opts.all) {
+    cb(null, chosen);
+  } else {
+    cb(null, chosen[0].address, chosen[0].family);
+  }
 };
 
 /** 检测音频魔数与扣除 ID3v2 标签后的有效码率 */
@@ -173,10 +201,88 @@ const isMetaMatched = (title, artist, match) => {
   return true;
 };
 
+const downloadSingleHop = (parsed, addresses, headers, timeoutMs) =>
+  new Promise((resolve, reject) => {
+    const mod = parsed.protocol === "https:" ? https : http;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+    const req = mod.request(
+      parsed,
+      {
+        method: "GET",
+        headers,
+        lookup: createPinnedLookup(addresses),
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          finish(null, { redirect: res.headers.location || "" });
+          return;
+        }
+        if (status === 206) {
+          res.destroy();
+          finish(new Error("音源仅返回部分文件"));
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          finish(new Error(`音源 HTTP ${status}`));
+          return;
+        }
+        const length = Number(res.headers["content-length"] || 0);
+        if (length > MAX_BYTES) {
+          res.destroy();
+          finish(new Error("音源文件过大"));
+          return;
+        }
+        const contentType = String(res.headers["content-type"] || "");
+        if (/text\/html|application\/json/i.test(contentType)) {
+          res.destroy();
+          finish(new Error("不是音频内容"));
+          return;
+        }
+        const chunks = [];
+        let bytes = 0;
+        res.on("data", (chunk) => {
+          bytes += chunk.byteLength;
+          if (bytes > MAX_BYTES) {
+            res.destroy();
+            finish(new Error("音源超过大小限制"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          if (bytes < 80000) {
+            finish(new Error("音频文件太短"));
+            return;
+          }
+          finish(null, { buffer: Buffer.concat(chunks, bytes) });
+        });
+        res.on("error", (err) => finish(err));
+      },
+    );
+    const timer = setTimeout(() => {
+      req.destroy(new Error("音源下载超时"));
+    }, timeoutMs);
+    req.on("error", (err) => finish(err));
+    req.end();
+  });
+
 const download = async (url) => {
   let next = url;
+  const deadline = Date.now() + 30000;
   for (let attempt = 0; attempt < 5; attempt++) {
-    const parsed = await checkPublicAudioUrl(next);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("音源下载超时");
+    const { parsed, addresses } = await resolvePublicAudioUrl(next);
     const host = parsed.hostname.toLowerCase();
     const referer = /(^|\.)kugou\.com$/.test(host)
       ? "https://www.kugou.com/"
@@ -189,48 +295,23 @@ const download = async (url) => {
             : /(^|\.)(126\.net|163\.com)$/.test(host)
               ? "https://music.163.com/"
               : undefined;
-    const response = await fetch(next, {
-      redirect: "manual",
-      headers: {
+    const result = await downloadSingleHop(
+      parsed,
+      addresses,
+      {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0 Safari/537.36",
         Accept: "*/*",
         ...(referer ? { Referer: referer } : {}),
       },
-      signal: AbortSignal.timeout(30000),
-    });
-    if (response.status >= 300 && response.status < 400) {
-      const redirect = response.headers.get("location");
-      if (!redirect) throw new Error("无效的音源跳转");
-      next = new URL(redirect, next).toString();
-      await response.body?.cancel();
+      Math.max(1000, deadline - Date.now()),
+    );
+    if (result.redirect !== undefined) {
+      if (!result.redirect) throw new Error("无效的音源跳转");
+      next = new URL(result.redirect, next).toString();
       continue;
     }
-    if (response.status === 206) {
-      await response.body?.cancel();
-      throw new Error("音源仅返回部分文件");
-    }
-    if (!response.ok || !response.body) throw new Error(`音源 HTTP ${response.status}`);
-    const length = Number(response.headers.get("content-length") || 0);
-    if (length > MAX_BYTES) throw new Error("音源文件过大");
-    const contentType = response.headers.get("content-type") || "";
-    if (/text\/html|application\/json/i.test(contentType)) throw new Error("不是音频内容");
-    const chunks = [];
-    let bytes = 0;
-    const reader = response.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > MAX_BYTES) throw new Error("音源超过大小限制");
-        chunks.push(Buffer.from(value));
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    if (bytes < 80000) throw new Error("音频文件太短");
-    return Buffer.concat(chunks, bytes);
+    return result.buffer;
   }
   throw new Error("音源跳转次数过多");
 };

@@ -1040,7 +1040,7 @@ export class AutomixManager {
             statusStore.playIndex = targetIndex;
             statusStore.endAutomixFx();
             playerController.setupSongUI(targetSong, options.startSeek);
-            playerController.afterPlaySetup(targetSong);
+            playerController.afterPlaySetup(targetSong, Boolean(audioSource.isTrial));
           },
         },
         options.initialRate,

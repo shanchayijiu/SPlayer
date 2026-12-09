@@ -272,12 +272,15 @@ export const useSongMenu = () => {
     } else {
       let response: Response | null = null;
       if (unlock.verifiedAudioToken && unlock.verifiedSha256) {
+        const settingStore = useSettingStore();
+        const customBase = (settingStore.unblockApiServer || "").trim().replace(/\/+$/, "");
+        const streamBase = customBase || "/api/unblock";
         const tokenParams = new URLSearchParams({
           token: unlock.verifiedAudioToken,
           songId: String(song.id),
           sha256: unlock.verifiedSha256,
         });
-        const cachedRes = await fetch(`/api/unblock/stream?${tokenParams.toString()}`).catch(
+        const cachedRes = await fetch(`${streamBase}/stream?${tokenParams.toString()}`).catch(
           () => null,
         );
         if (cachedRes?.ok) response = cachedRes;

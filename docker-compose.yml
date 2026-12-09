@@ -17,6 +17,10 @@ services:
       # - AUTO_DETECT_API_KEY=your-secret-api-key
       # 网易云服务端 IP, 可在宿主机通过 ping music.163.com 获得
       - NETEASE_SERVER_IP=220.197.30.65
+      # 自动为网易云请求注入中国大陆随机 IP，避免海外服务器/反代取链被拦截
+      - ENABLE_RANDOM_CN_IP=true
+      # 默认关闭 UNM 全局劫持，官方接口直连网易云，付费歌曲走带声纹校验的 /api/unblock
+      - ENABLE_UNM_PROXY=false
       # UnblockNeteaseMusic 使用的音源, 支持列表见 https://github.com/UnblockNeteaseMusic/server?tab=readme-ov-file#%E9%9F%B3%E6%BA%90%E6%B8%85%E5%8D%95
       - UNBLOCK_SOURCES=kugou kuwo bodian migu splayer pyncmd bilibili ytdlp
       # 可添加 UnblockNeteaseMusic 支持的任何环境变量, 支持列表见 https://github.com/UnblockNeteaseMusic/server?tab=readme-ov-file#%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F

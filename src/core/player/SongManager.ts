@@ -190,6 +190,24 @@ class SongManager {
   };
 
   /**
+   * 为 Web 端构造音频流代理地址，避免官方 CDN / 第三方源缺少 CORS 头或 Mixed Content 导致播放失败
+   * 官方免费歌、云盘和电台强制走同源 /api/unblock/stream，不绑定外部自定义 unblockApiServer
+   */
+  private buildWebStreamProxyUrl(rawUrl: string, allowCustomServer: boolean = false): string {
+    if (!rawUrl || rawUrl.startsWith("blob:") || rawUrl.startsWith("data:")) {
+      return rawUrl;
+    }
+    if (rawUrl.startsWith("/") && !rawUrl.startsWith("//")) {
+      return rawUrl;
+    }
+    const normalized = rawUrl.startsWith("//") ? `https:${rawUrl}` : rawUrl;
+    const settingStore = useSettingStore();
+    const customBase = allowCustomServer ? (settingStore.unblockApiServer || "").trim() : "";
+    const base = customBase && !isElectron ? customBase.replace(/\/+$/, "") : "/api/unblock";
+    return `${base}/stream?url=${encodeURIComponent(normalized)}`;
+  }
+
+  /**
    * 获取在线播放链接
    * @param id 歌曲id
    * @returns 在线播放信息
@@ -236,13 +254,10 @@ class SongManager {
     if (!songData || !songData?.url) return { id, url: undefined };
     // 是否仅能试听
     const isTrial = songData?.freeTrialInfo != null;
-    // 返回歌曲地址
+    // 返回歌曲地址：Web 端统一经同源 /api/unblock/stream 代理，避免网易云 CDN 缺少 CORS 头导致 WebAudio 播放失败
     const normalizedUrl = isElectron
       ? songData.url
-      : songData.url
-          .replace(/^http:/, "https:")
-          .replace(/m804\.music\.126\.net/g, "m801.music.126.net")
-          .replace(/m704\.music\.126\.net/g, "m701.music.126.net");
+      : this.buildWebStreamProxyUrl(songData.url, false);
     // 若为试听且未开启试听播放，则将 url 置为空，仅标记为试听
     const finalUrl = isTrial && !settingStore.playSongDemo ? null : normalizedUrl;
 
@@ -380,7 +395,7 @@ class SongManager {
     const rawUrl = verified.result.url;
     let quality = QualityType.HQ;
     if (rawUrl.includes(".flac") || rawUrl.includes(".wav")) quality = QualityType.SQ;
-    const playUrl = !isElectron ? `/api/unblock/stream?url=${encodeURIComponent(rawUrl)}` : rawUrl;
+    const playUrl = !isElectron ? this.buildWebStreamProxyUrl(rawUrl, true) : rawUrl;
     console.info(`[Unlock] ${songId} 通过音源 ${verified.server} 的声音指纹验证`);
     return {
       id: songId,
@@ -484,7 +499,13 @@ class SongManager {
         // 付费歌：优先 unlock
         const unlockUrl = await this.getUnlockSongUrl(nextSong);
         if (unlockUrl.url) {
-          this.nextPrefetch = { id: songId, url: unlockUrl.url, isUnlocked: true };
+          this.nextPrefetch = {
+            id: songId,
+            url: unlockUrl.url,
+            isUnlocked: true,
+            quality: unlockUrl.quality,
+            source: unlockUrl.source,
+          };
           return this.nextPrefetch;
         }
         // unlock 失败再试官方
@@ -494,12 +515,20 @@ class SongManager {
             id: songId,
             url: officialUrl,
             isUnlocked: false,
+            isTrial: false,
             quality,
             source: "official",
           };
           return this.nextPrefetch;
         } else if (officialUrl && settingStore.playSongDemo) {
-          this.nextPrefetch = { id: songId, url: officialUrl, source: "official" };
+          this.nextPrefetch = {
+            id: songId,
+            url: officialUrl,
+            isUnlocked: false,
+            isTrial: true,
+            quality,
+            source: "official",
+          };
           return this.nextPrefetch;
         }
         return;
@@ -619,14 +648,28 @@ class SongManager {
         const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!song.pc);
         if (officialUrl && (!isTrial || (isTrial && settingStore.playSongDemo))) {
           if (isTrial) window.$message.warning("当前歌曲仅可试听");
-          return { id: songId, url: officialUrl, quality, isUnlocked: false, source: "official" };
+          return {
+            id: songId,
+            url: officialUrl,
+            quality,
+            isUnlocked: false,
+            isTrial,
+            source: "official",
+          };
         }
       } else {
         // 免费歌 / 云盘：只使用官方，不在失败或试听时请求第三方
         const { url: officialUrl, isTrial, quality } = await this.getOnlineUrl(songId, !!song.pc);
         if (officialUrl && (!isTrial || settingStore.playSongDemo)) {
           if (isTrial) window.$message.warning("当前歌曲仅可试听");
-          return { id: songId, url: officialUrl, quality, isUnlocked: false, source: "official" };
+          return {
+            id: songId,
+            url: officialUrl,
+            quality,
+            isUnlocked: false,
+            isTrial,
+            source: "official",
+          };
         }
       }
       // 最后的兜底：检查本地是否有缓存（不区分音质）

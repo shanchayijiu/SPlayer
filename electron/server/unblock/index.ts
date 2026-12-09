@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import type { Agent } from "undici";
 import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { SongUrlResult } from "./unblock";
@@ -14,7 +14,7 @@ import { getOdysphereSongUrl } from "./odysphere";
 import { getByfunsSongUrl } from "./byfuns";
 import { getKugouSongUrl, getQQSongUrl, getMiguSongUrl } from "./extra-sources";
 import { verifyRemoteAudioFingerprint } from "./verify";
-import { isPublicAudioAddress, MAX_AUDIO_BYTES, publicAudioAgent } from "./fingerprint";
+import { isPublicAudioAddress, publicAudioAgent } from "./fingerprint";
 import { takeVerifiedUploadAudio } from "./verified-upload-audio";
 import type { SongMatchInfo } from "./unblock";
 
@@ -58,6 +58,19 @@ export const initUnblockAPI = async (fastify: FastifyInstance) => {
     });
   });
   // Web 端音频流代理：兼容浏览器打开本地 25884 服务，带 SSRF 防护与已验证音频复用
+  const STREAM_MAX_BYTES = 512 * 1024 * 1024;
+  const setStreamCors = (reply: FastifyReply) => {
+    reply.header("access-control-allow-origin", "*");
+    reply.header("access-control-allow-methods", "GET, HEAD, OPTIONS");
+    reply.header("access-control-allow-headers", "Range, Content-Type");
+    reply.header("access-control-expose-headers", "Content-Length, Content-Range, Accept-Ranges");
+  };
+
+  fastify.options("/unblock/stream", async (_req, reply) => {
+    setStreamCors(reply);
+    return reply.status(204).send();
+  });
+
   fastify.get(
     "/unblock/stream",
     async (
@@ -66,9 +79,11 @@ export const initUnblockAPI = async (fastify: FastifyInstance) => {
       }>,
       reply: FastifyReply,
     ) => {
+      setStreamCors(reply);
+      const isHead = req.method === "HEAD";
       const { url: targetUrl, token, songId, sha256 } = req.query;
-      // 优先一次性复用服务端已通过校验的内存音频字节，避免二次下载
-      if (token && songId && sha256) {
+      // 仅 GET 消费一次性内存缓存音频，防止 HEAD 探测误销毁云盘复用令牌
+      if (!isHead && token && songId && sha256) {
         const cached = takeVerifiedUploadAudio(token, Number(songId), sha256);
         if (cached) {
           reply.header("content-type", "application/octet-stream");
@@ -79,11 +94,42 @@ export const initUnblockAPI = async (fastify: FastifyInstance) => {
       if (!targetUrl) {
         return reply.status(400).send({ error: "missing url parameter" });
       }
+      const abortController = new AbortController();
+      let headerTimer: ReturnType<typeof setTimeout> | null = null;
+      let clientClosed = false;
+      let timedOut = false;
+      let upstream: Response | null = null;
+      const onClose = () => {
+        clientClosed = true;
+        if (headerTimer) {
+          clearTimeout(headerTimer);
+          headerTimer = null;
+        }
+        abortController.abort();
+      };
+      req.raw.on("aborted", onClose);
+      reply.raw.on("close", () => {
+        if (!reply.raw.writableEnded) onClose();
+      });
       try {
         let next = targetUrl;
-        let upstream: Response | null = null;
+        const connectDeadline = Date.now() + 20000;
         for (let hop = 0; hop < 5; hop++) {
-          const parsed = new URL(next);
+          if (clientClosed) {
+            if (!reply.raw.destroyed) reply.raw.destroy();
+            return reply.hijack();
+          }
+          const remaining = connectDeadline - Date.now();
+          if (remaining <= 0) {
+            timedOut = true;
+            return reply.status(504).send({ error: "upstream stream timeout" });
+          }
+          let parsed: URL;
+          try {
+            parsed = new URL(next);
+          } catch {
+            return reply.status(400).send({ error: "invalid target url" });
+          }
           const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
           if (
             !["http:", "https:"].includes(parsed.protocol) ||
@@ -111,49 +157,108 @@ export const initUnblockAPI = async (fastify: FastifyInstance) => {
             ...(referer ? { Referer: referer } : {}),
           };
           if (typeof req.headers.range === "string") headers.Range = req.headers.range;
-          upstream = await fetch(next, {
-            dispatcher: publicAudioAgent,
-            redirect: "manual",
-            headers,
-            signal: AbortSignal.timeout(60000),
-          } as RequestInit & { dispatcher: Agent });
+          // 所有跳转共享 20s 建连上限，响应头返回后清除定时器，避免长曲目中途截断
+          headerTimer = setTimeout(() => {
+            timedOut = true;
+            abortController.abort();
+          }, remaining);
+          try {
+            upstream = await fetch(next, {
+              method: isHead ? "HEAD" : "GET",
+              dispatcher: publicAudioAgent,
+              redirect: "manual",
+              headers,
+              signal: abortController.signal,
+            } as RequestInit & { dispatcher: Agent });
+          } finally {
+            if (headerTimer) {
+              clearTimeout(headerTimer);
+              headerTimer = null;
+            }
+          }
           if (upstream.status >= 300 && upstream.status < 400) {
             const loc = upstream.headers.get("location");
             await upstream.body?.cancel().catch(() => {});
+            upstream = null;
             if (!loc) return reply.status(502).send({ error: "invalid upstream redirect" });
             next = new URL(loc, next).toString();
-            upstream = null;
             continue;
           }
           break;
         }
-        if (!upstream || !upstream.body) {
+        if (!upstream) {
           return reply.status(502).send({ error: "too many redirects" });
         }
+        if (upstream.status === 416) {
+          const contentRange = upstream.headers.get("content-range");
+          await upstream.body?.cancel().catch(() => {});
+          if (contentRange) reply.header("content-range", contentRange);
+          return reply.status(416).send({ error: "range not satisfiable" });
+        }
         if (!upstream.ok && upstream.status !== 206) {
-          await upstream.body.cancel().catch(() => {});
+          await upstream.body?.cancel().catch(() => {});
           return reply.status(upstream.status).send({ error: `upstream ${upstream.status}` });
         }
         const contentType = upstream.headers.get("content-type") || "audio/mpeg";
         if (/text\/html|application\/json/i.test(contentType)) {
-          await upstream.body.cancel().catch(() => {});
+          await upstream.body?.cancel().catch(() => {});
           return reply.status(502).send({ error: "upstream non-audio content" });
         }
         const contentLength = Number(upstream.headers.get("content-length") || 0);
-        if (contentLength > MAX_AUDIO_BYTES) {
-          await upstream.body.cancel().catch(() => {});
+        if (contentLength > STREAM_MAX_BYTES) {
+          await upstream.body?.cancel().catch(() => {});
           return reply.status(413).send({ error: "upstream audio too large" });
+        }
+        const acceptRanges = upstream.headers.get("accept-ranges");
+        const contentRange = upstream.headers.get("content-range");
+        // HEAD 请求用 hijack 直接写出真实响应头，防止 Fastify headRouteOnSendHandler 把 Content-Length 覆写为 0
+        if (isHead || !upstream.body) {
+          await upstream.body?.cancel().catch(() => {});
+          reply.hijack();
+          reply.raw.writeHead(upstream.status, {
+            "access-control-allow-origin": "*",
+            "access-control-allow-methods": "GET, HEAD, OPTIONS",
+            "access-control-allow-headers": "Range, Content-Type",
+            "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges",
+            "content-type": contentType,
+            "cache-control": "private, max-age=300",
+            ...(acceptRanges ? { "accept-ranges": acceptRanges } : {}),
+            ...(contentLength > 0 ? { "content-length": String(contentLength) } : {}),
+            ...(contentRange ? { "content-range": contentRange } : {}),
+          });
+          reply.raw.end();
+          return;
         }
         reply.code(upstream.status);
         reply.header("content-type", contentType);
-        reply.header("cache-control", "public, max-age=3600");
-        if (contentLength > 0) reply.header("content-length", String(contentLength));
-        const contentRange = upstream.headers.get("content-range");
-        if (contentRange) reply.header("content-range", contentRange);
-        const acceptRanges = upstream.headers.get("accept-ranges");
+        reply.header("cache-control", "private, max-age=300");
         if (acceptRanges) reply.header("accept-ranges", acceptRanges);
-        return reply.send(Readable.fromWeb(upstream.body as never));
+        if (contentLength > 0) reply.header("content-length", String(contentLength));
+        if (contentRange) reply.header("content-range", contentRange);
+        let streamed = 0;
+        const limiter = new Transform({
+          transform(chunk: Buffer, _enc, cb) {
+            streamed += chunk.byteLength;
+            if (streamed > STREAM_MAX_BYTES) {
+              abortController.abort();
+              cb(new Error("stream exceeded max bytes"));
+              return;
+            }
+            cb(null, chunk);
+          },
+        });
+        const nodeStream = Readable.fromWeb(upstream.body as never);
+        nodeStream.on("error", (err) => limiter.destroy(err));
+        return reply.send(nodeStream.pipe(limiter));
       } catch (error) {
+        await upstream?.body?.cancel().catch(() => {});
+        if (clientClosed) {
+          if (!reply.raw.destroyed) reply.raw.destroy();
+          return reply.hijack();
+        }
+        if (timedOut) {
+          return reply.status(504).send({ error: "upstream stream timeout" });
+        }
         const message = error instanceof Error ? error.message : String(error);
         const cause = (error as { cause?: { message?: string } })?.cause?.message || "";
         if (message.includes("本地网络") || cause.includes("本地网络")) {

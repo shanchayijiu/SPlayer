@@ -1,4 +1,5 @@
 const http = require("http");
+const https = require("https");
 const { createHash } = require("crypto");
 const { URL } = require("url");
 const { encryptQuery } = require("./electron/server/unblock/kwDES.js");
@@ -1354,112 +1355,245 @@ const getMiguSongUrl = async (match) => {
   }
 };
 
-// 音频流代理：防 SSRF、校验每跳公网地址、限制体积与超时
-const MAX_STREAM_BYTES = 80 * 1024 * 1024;
+// 音频流代理：DNS 钉扎防 SSRF、全跳转统一 20s 建连上限、原生管道背压与空闲超时
+const MAX_STREAM_BYTES = 512 * 1024 * 1024;
+const STREAM_CONNECT_TIMEOUT_MS = 20000;
+const STREAM_IDLE_TIMEOUT_MS = 30000;
+const STREAM_CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, HEAD, OPTIONS",
+  "access-control-allow-headers": "Range, Content-Type",
+  "access-control-expose-headers": "Content-Length, Content-Range, Accept-Ranges",
+};
+
+const pickAudioReferer = (host) => {
+  if (/(^|\.)kugou\.com$/.test(host)) return "https://www.kugou.com/";
+  if (/(^|\.)kuwo\.cn$/.test(host)) return "https://www.kuwo.cn/";
+  if (/(^|\.)(qq\.com|tencent\.com)$/.test(host)) return "https://y.qq.com/";
+  if (/(^|\.)migu\.cn$/.test(host)) return "https://music.migu.cn/";
+  if (/(^|\.)(126\.net|163\.com)$/.test(host)) return "https://music.163.com/";
+  return undefined;
+};
+
+const openPinnedUpstream = (parsed, addresses, method, headers, timeoutMs, createPinnedLookup, onReq) =>
+  new Promise((resolve, reject) => {
+    const mod = parsed.protocol === "https:" ? https : http;
+    let settled = false;
+    const finish = (err, res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    };
+    const upstreamReq = mod.request(
+      parsed,
+      {
+        method,
+        headers,
+        lookup: createPinnedLookup(addresses),
+      },
+      (upstreamRes) => finish(null, upstreamRes),
+    );
+    onReq(upstreamReq);
+    const timer = setTimeout(() => {
+      const err = new Error("upstream stream timeout");
+      err.code = "ETIMEDOUT";
+      upstreamReq.destroy(err);
+    }, timeoutMs);
+    upstreamReq.on("error", (err) => finish(err));
+    upstreamReq.end();
+  });
+
 const streamAudio = async (req, res) => {
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, STREAM_CORS_HEADERS);
+    res.end();
+    return;
+  }
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { ...STREAM_CORS_HEADERS, "content-type": "application/json; charset=utf-8" });
+    res.end(JSON.stringify({ error: "method not allowed" }));
+    return;
+  }
   const url = new URL(req.url, "http://localhost");
   const targetUrl = url.searchParams.get("url");
   if (!targetUrl) {
     return json(res, 400, { error: "missing url parameter" });
   }
-  try {
-    const { checkPublicAudioUrl } = await import("./docker-fingerprint.mjs");
-    let next = targetUrl;
-    let response = null;
-    for (let hop = 0; hop < 5; hop++) {
-      const parsed = await checkPublicAudioUrl(next);
-      const host = parsed.hostname.toLowerCase();
-      let referer = "https://music.163.com/";
-      if (host.includes("kugou")) referer = "https://www.kugou.com/";
-      else if (host.includes("kuwo")) referer = "https://www.kuwo.cn/";
-      else if (host.includes("qq.com") || host.includes("tencent")) referer = "https://y.qq.com/";
-      else if (host.includes("migu")) referer = "https://music.migu.cn/";
-      else if (host.includes("126.net") || host.includes("163.com"))
-        referer = "https://music.163.com/";
+  let clientClosed = false;
+  let activeUpstreamReq = null;
+  let activeUpstreamRes = null;
+  const onClientClose = () => {
+    clientClosed = true;
+    activeUpstreamReq?.destroy();
+    activeUpstreamRes?.destroy();
+  };
+  req.on("aborted", onClientClose);
+  res.on("close", () => {
+    if (!res.writableEnded) onClientClose();
+  });
 
+  try {
+    const { resolvePublicAudioUrl, createPinnedLookup } = await import("./docker-fingerprint.mjs");
+    let next = targetUrl;
+    let upstreamRes = null;
+    const connectDeadline = Date.now() + STREAM_CONNECT_TIMEOUT_MS;
+
+    for (let hop = 0; hop < 5; hop++) {
+      if (clientClosed || res.destroyed) return;
+      const remaining = connectDeadline - Date.now();
+      if (remaining <= 0) {
+        const err = new Error("upstream stream timeout");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      let dnsTimer = null;
+      let resolved;
+      try {
+        resolved = await Promise.race([
+          resolvePublicAudioUrl(next),
+          new Promise((_, reject) => {
+            dnsTimer = setTimeout(() => {
+              const err = new Error("upstream stream timeout");
+              err.code = "ETIMEDOUT";
+              reject(err);
+            }, remaining);
+          }),
+        ]);
+      } finally {
+        if (dnsTimer) {
+          clearTimeout(dnsTimer);
+          dnsTimer = null;
+        }
+      }
+      const { parsed, addresses } = resolved;
+      if (clientClosed || res.destroyed) return;
+      const hopRemaining = connectDeadline - Date.now();
+      if (hopRemaining <= 0) {
+        const err = new Error("upstream stream timeout");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      const referer = pickAudioReferer(host);
       const reqHeaders = {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        Referer: referer,
         Accept: "*/*",
+        ...(referer ? { Referer: referer } : {}),
       };
       if (req.headers.range) reqHeaders.Range = req.headers.range;
 
-      response = await fetch(next, {
-        headers: reqHeaders,
-        redirect: "manual",
-        signal: AbortSignal.timeout(60000),
-      });
-      if (response.status >= 300 && response.status < 400) {
-        const loc = response.headers.get("location");
-        await response.body?.cancel().catch(() => {});
+      upstreamRes = await openPinnedUpstream(
+        parsed,
+        addresses,
+        req.method === "HEAD" ? "HEAD" : "GET",
+        reqHeaders,
+        hopRemaining,
+        createPinnedLookup,
+        (r) => {
+          activeUpstreamReq = r;
+        },
+      );
+      activeUpstreamRes = upstreamRes;
+      const status = upstreamRes.statusCode || 0;
+      if (status >= 300 && status < 400) {
+        const loc = upstreamRes.headers.location;
+        upstreamRes.destroy();
+        upstreamRes = null;
+        activeUpstreamRes = null;
         if (!loc) return json(res, 502, { error: "invalid upstream redirect" });
         next = new URL(loc, next).toString();
-        response = null;
         continue;
       }
       break;
     }
-    if (!response) {
+
+    if (clientClosed || res.destroyed) {
+      upstreamRes?.destroy();
+      return;
+    }
+    if (!upstreamRes) {
       return json(res, 502, { error: "too many redirects" });
     }
-    if (!response.ok && response.status !== 206) {
-      return json(res, response.status, { error: `upstream returned ${response.status}` });
+    const status = upstreamRes.statusCode || 502;
+    if (status === 416) {
+      const contentRange = upstreamRes.headers["content-range"];
+      upstreamRes.destroy();
+      res.writeHead(416, {
+        ...STREAM_CORS_HEADERS,
+        "content-type": "application/json; charset=utf-8",
+        ...(contentRange ? { "content-range": String(contentRange) } : {}),
+      });
+      res.end(JSON.stringify({ error: "range not satisfiable" }));
+      return;
     }
-    const contentType = response.headers.get("content-type") || "audio/mpeg";
-    if (
-      String(contentType).includes("text/html") ||
-      String(contentType).includes("application/json")
-    ) {
-      await response.body?.cancel().catch(() => {});
+    if ((status < 200 || status >= 300) && status !== 206) {
+      upstreamRes.destroy();
+      return json(res, status, { error: `upstream returned ${status}` });
+    }
+    const contentType = String(upstreamRes.headers["content-type"] || "audio/mpeg");
+    if (/text\/html|application\/json/i.test(contentType)) {
+      upstreamRes.destroy();
       return json(res, 502, { error: `upstream non-audio content-type: ${contentType}` });
     }
-    const contentLength = Number(response.headers.get("content-length") || 0);
+    const contentLength = Number(upstreamRes.headers["content-length"] || 0);
     if (contentLength > MAX_STREAM_BYTES) {
-      await response.body?.cancel().catch(() => {});
+      upstreamRes.destroy();
       return json(res, 413, { error: "upstream audio too large" });
     }
-    const contentRange = response.headers.get("content-range");
-    const acceptRanges = response.headers.get("accept-ranges");
-    res.writeHead(response.status, {
+    const contentRange = upstreamRes.headers["content-range"];
+    const acceptRanges = upstreamRes.headers["accept-ranges"];
+    res.writeHead(status, {
+      ...STREAM_CORS_HEADERS,
       "content-type": contentType,
-      "access-control-allow-origin": "*",
-      "cache-control": "public, max-age=3600",
+      "cache-control": "private, max-age=300",
+      ...(acceptRanges ? { "accept-ranges": String(acceptRanges) } : {}),
       ...(contentLength > 0 ? { "content-length": String(contentLength) } : {}),
-      ...(contentRange ? { "content-range": contentRange } : {}),
-      ...(acceptRanges ? { "accept-ranges": acceptRanges } : {}),
+      ...(contentRange ? { "content-range": String(contentRange) } : {}),
     });
-    const reader = response.body.getReader();
-    let streamed = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          res.end();
-          return;
-        }
-        streamed += value.byteLength;
-        if (streamed > MAX_STREAM_BYTES) {
-          await reader.cancel().catch(() => {});
-          res.destroy();
-          return;
-        }
-        res.write(Buffer.from(value));
-      }
-    } catch {
-      await reader.cancel().catch(() => {});
-      if (!res.writableEnded) res.end();
+    if (req.method === "HEAD") {
+      upstreamRes.destroy();
+      res.end();
+      return;
     }
+
+    // 流式阶段使用空闲超时和原生 pipe 背压；异常中断时 destroy 响应而非伪造正常结束
+    let streamed = 0;
+    upstreamRes.setTimeout(STREAM_IDLE_TIMEOUT_MS, () => {
+      upstreamRes.destroy(new Error("upstream stream idle timeout"));
+    });
+    upstreamRes.on("data", (chunk) => {
+      streamed += chunk.byteLength;
+      if (streamed > MAX_STREAM_BYTES) {
+        upstreamRes.destroy(new Error("stream exceeded max bytes"));
+      }
+    });
+    upstreamRes.on("error", () => {
+      if (!res.destroyed) res.destroy();
+    });
+    upstreamRes.pipe(res);
   } catch (error) {
+    activeUpstreamReq?.destroy();
+    activeUpstreamRes?.destroy();
+    if (clientClosed || res.destroyed) return;
+    if (error && error.code === "ETIMEDOUT" && !res.headersSent) {
+      return json(res, 504, { error: "upstream stream timeout" });
+    }
     const msg = error && error.message ? error.message : String(error);
     console.error("Stream proxy error:", msg);
     if (!res.headersSent) {
+      if (msg.includes("无效的音源地址")) {
+        return json(res, 400, { error: "invalid target url" });
+      }
       const status = msg.includes("本地网络") || msg.includes("协议无效") ? 403 : 502;
       return json(res, status, {
         error: status === 403 ? "forbidden target url" : "stream proxy failed",
       });
     }
-    res.end();
+    res.destroy();
   }
 };
 
@@ -1473,6 +1607,11 @@ const checkedResult = async (result, match) => {
 
 const server = http.createServer(async (req, res) => {
   try {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, STREAM_CORS_HEADERS);
+      res.end();
+      return;
+    }
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/unblock" || url.pathname === "/") {
       return json(res, 200, {
@@ -1480,8 +1619,8 @@ const server = http.createServer(async (req, res) => {
         description: "SPlayer Docker UnblockAPI service",
       });
     }
-    // 音频流代理端点
-    if (url.pathname === "/stream") {
+    // 音频流代理端点（同时兼容直连 3001 的 /unblock/stream 路径）
+    if (url.pathname === "/stream" || url.pathname === "/unblock/stream") {
       return await streamAudio(req, res);
     }
     if (url.pathname === "/unblock/netease" || url.pathname === "/netease") {

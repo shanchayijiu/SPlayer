@@ -95,6 +95,8 @@ RUN UNM_DIR=$(npm root -g)/@unblockneteasemusic/server \
     && grep -q "splayer:" "$UNM_DIR/src/consts.js" \
     || sed -i "s|pyncmd: require('./provider/pyncmd'),|pyncmd: require('./provider/pyncmd'),\n\tsplayer: require('./provider/splayer'),|" "$UNM_DIR/src/consts.js"
 
+ENV ENABLE_RANDOM_CN_IP=true
+
 ENTRYPOINT ["/docker-entrypoint.sh"]
 
 CMD ["node", "/opt/ncm-api/app.js"]
