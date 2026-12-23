@@ -1,21 +1,13 @@
 #!/bin/sh
 
-set -e
+echo "[entrypoint] SPlayer Altare starting (uid $(id -u))..."
 
-echo "[entrypoint] SPlayer Altare starting..."
-
-# Respect PORT environment variable for Altare
 LISTEN_PORT="${PORT:-25884}"
 echo "[entrypoint] Listening on port ${LISTEN_PORT}"
 
-# Update nginx port dynamically
-sed -i "s/listen\s\+[0-9]\+;/listen       ${LISTEN_PORT};/" /etc/nginx/conf.d/default.conf
-sed -i "s/listen\s\+\[::\]:[0-9]\+;/listen  [::]:${LISTEN_PORT};/" /etc/nginx/conf.d/default.conf
-
-# Backend Node services with supervision and restart
 start_supervised() {
-  local name="$1"
-  local script="$2"
+  name="$1"
+  script="$2"
   while true; do
     echo "[entrypoint] Starting ${name}"
     NODE_USE_ENV_PROXY=1 node "${script}" 2>&1 || true
@@ -24,20 +16,44 @@ start_supervised() {
   done
 }
 
-# Start backend services in background
 start_supervised "NeteaseCloudMusicAPI" "/opt/ncm-api/app.js" &
 start_supervised "UnblockAPI" "/docker-unblock-api.js" &
 start_supervised "AutoDetect" "/docker-auto-detect.js" &
 
-# Pin music.163.com to resolved address for nginx upstream
-# (Altare has normal DNS, but keep for consistency with local setup)
+# Best-effort hosts pinning; non-root on Altare cannot write /etc/hosts.
 for h in music.163.com interface.music.163.com interface3.music.163.com; do
   ip=$(nslookup "$h" 2>/dev/null | awk '/^Address: /{a=$2} END{print a}')
-  if [ -n "$ip" ] && ! grep -q "$h" /etc/hosts; then
-    echo "$ip $h" >> /etc/hosts
+  if [ -n "$ip" ] && ! grep -q "$h" /etc/hosts 2>/dev/null; then
+    echo "$ip $h" >> /etc/hosts 2>/dev/null || echo "[entrypoint] /etc/hosts not writable, skipping pin for $h"
   fi
 done
 
-# Start nginx in foreground
+# Build a self-contained nginx config under /tmp so non-root can run it:
+# pid, logs and temp dirs all live in writable space.
+NGINX_DIR=/tmp/splayer-nginx
+mkdir -p "$NGINX_DIR/client_body" "$NGINX_DIR/proxy" "$NGINX_DIR/fastcgi" "$NGINX_DIR/uwsgi" "$NGINX_DIR/scgi"
+
+sed "s/listen[[:space:]]\+[0-9]\+;/listen       ${LISTEN_PORT};/; s/listen[[:space:]]\+\[::\]:[0-9]\+;/listen  [::]:${LISTEN_PORT};/" \
+  /etc/nginx/conf.d/default.conf > "$NGINX_DIR/server.conf"
+
+cat > "$NGINX_DIR/nginx.conf" <<EOF
+pid $NGINX_DIR/nginx.pid;
+error_log /dev/stderr warn;
+worker_processes 1;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  access_log /dev/stdout;
+  sendfile on;
+  client_body_temp_path $NGINX_DIR/client_body;
+  proxy_temp_path $NGINX_DIR/proxy;
+  fastcgi_temp_path $NGINX_DIR/fastcgi;
+  uwsgi_temp_path $NGINX_DIR/uwsgi;
+  scgi_temp_path $NGINX_DIR/scgi;
+  include $NGINX_DIR/server.conf;
+}
+EOF
+
 echo "[entrypoint] Starting nginx on port ${LISTEN_PORT}"
-exec nginx -g 'daemon off;'
+exec nginx -c "$NGINX_DIR/nginx.conf" -p "$NGINX_DIR" -g 'daemon off;'
