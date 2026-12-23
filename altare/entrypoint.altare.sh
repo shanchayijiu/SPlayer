@@ -10,13 +10,13 @@ start_supervised() {
   script="$2"
   while true; do
     echo "[entrypoint] Starting ${name}"
-    NODE_USE_ENV_PROXY=1 node "${script}" 2>&1 || true
+    NODE_USE_ENV_PROXY=1 PORT="${SVC_PORT:-}" node "${script}" 2>&1 || true
     echo "[entrypoint] ${name} exited, restarting in 3s..."
     sleep 3
   done
 }
 
-start_supervised "NeteaseCloudMusicAPI" "/opt/ncm-api/app.js" &
+SVC_PORT=3000 start_supervised "NeteaseCloudMusicAPI" "/opt/ncm-api/app.js" &
 start_supervised "UnblockAPI" "/docker-unblock-api.js" &
 start_supervised "AutoDetect" "/docker-auto-detect.js" &
 
