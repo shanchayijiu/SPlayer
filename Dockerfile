@@ -50,7 +50,7 @@ RUN apk add --no-cache npm python3 chromaprint patch \
     && NCM_DIR="$(npm root -g)/@neteasecloudmusicapienhanced/api" \
     && UNM_DIR="$(npm root -g)/@unblockneteasemusic/server" \
     && (cd "$NCM_DIR" && patch -p1 < /tmp/ncm.patch) \
-    && cp /tmp/ncm-request-override.js "$NCM_DIR/module/request.js" \
+    && cp /tmp/ncm-request-override.js "$NCM_DIR/util/request.js" \
     && ln -s "$NCM_DIR" /opt/ncm-api \
     && ln -s "$UNM_DIR" /opt/unm-server \
     && rm -f /tmp/ncm.patch /tmp/ncm-request-override.js \
