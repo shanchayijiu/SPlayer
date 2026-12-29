@@ -30,6 +30,8 @@ FROM nginx:1.27-alpine-slim AS app
 
 # Tinyauth v5 static Go binary from upstream image (runs as /usr/local/bin/tinyauth)
 COPY --from=ghcr.io/tinyauthapp/tinyauth:v5 /tinyauth/tinyauth /usr/local/bin/tinyauth
+COPY altare/background.jpg.b64 /tmp/background.jpg.b64
+RUN base64 -d /tmp/background.jpg.b64 > /usr/local/share/tinyauth-background.jpg && rm /tmp/background.jpg.b64
 
 # Web renderer output
 COPY --from=builder /app/out/renderer /usr/share/nginx/html
