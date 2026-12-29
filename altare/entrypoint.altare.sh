@@ -42,8 +42,8 @@ if [ -n "${TINYAUTH_AUTH_USERS:-}" ]; then
   export TINYAUTH_DATABASE_PATH="$TINYAUTH_DATA_DIR/tinyauth.db"
   export TINYAUTH_RESOURCES_PATH="$TINYAUTH_DATA_DIR/resources"
   mkdir -p "$TINYAUTH_RESOURCES_PATH"
-  cp /usr/local/share/tinyauth-background.jpg "$TINYAUTH_RESOURCES_PATH/background.jpg" 2>/dev/null || true
-  export TINYAUTH_UI_BACKGROUNDIMAGE="${TINYAUTH_UI_BACKGROUNDIMAGE:-/resources/background.jpg}"
+  cp /usr/local/share/tinyauth-background.jpg "$TINYAUTH_RESOURCES_PATH/background-v2.jpg" 2>/dev/null || true
+  export TINYAUTH_UI_BACKGROUNDIMAGE="${TINYAUTH_UI_BACKGROUNDIMAGE:-/resources/background-v2.jpg}"
   export TINYAUTH_SERVER_PORT=3004
   export TINYAUTH_AUTH_TRUSTEDPROXIES=127.0.0.1/32
   export TINYAUTH_AUTH_SESSIONEXPIRY="${TINYAUTH_AUTH_SESSIONEXPIRY:-2592000}"
