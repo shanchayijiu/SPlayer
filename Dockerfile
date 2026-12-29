@@ -28,11 +28,17 @@ RUN cp -LR node_modules/rusty-chromaprint-wasm /fingerprint-package
 # ========== Runtime Stage with Altare Overrides ==========
 FROM nginx:1.27-alpine-slim AS app
 
+# Tinyauth v5 static Go binary from upstream image (runs as /usr/local/bin/tinyauth)
+COPY --from=ghcr.io/tinyauthapp/tinyauth:v5 /tinyauth/tinyauth /usr/local/bin/tinyauth
+
 # Web renderer output
 COPY --from=builder /app/out/renderer /usr/share/nginx/html
 
 # Altare override files (replace originals)
 COPY altare/nginx.override.conf /etc/nginx/conf.d/default.conf
+# Empty auth gate snippet by default; entrypoint fills it when TINYAUTH_AUTH_USERS is set.
+# Non-.conf extension keeps it out of nginx's default include conf.d/*.conf.
+RUN : > /etc/nginx/conf.d/auth-gate.inc
 COPY altare/entrypoint.altare.sh /docker-entrypoint.sh
 COPY altare/docker-unblock-api.override.js /docker-unblock-api.js
 COPY altare/docker-fingerprint.override.mjs /docker-fingerprint.mjs
