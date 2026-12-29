@@ -31,7 +31,8 @@ SVC_PORT=3000 start_supervised "NeteaseCloudMusicAPI" "/opt/ncm-api/app.js" &
 start_supervised "UnblockAPI" "/docker-unblock-api.js" &
 start_supervised "AutoDetect" "/docker-auto-detect.js" &
 
-AUTH_GATE_INC=/etc/nginx/conf.d/auth-gate.inc
+# Altare 非 root 写不了 /etc，片段写 /tmp，生成 server.conf 时替换 include 路径
+AUTH_GATE_INC=/tmp/auth-gate.inc
 
 if [ -n "${TINYAUTH_AUTH_USERS:-}" ]; then
   echo "[entrypoint] Tinyauth enabled on port 3004"
@@ -69,7 +70,7 @@ done
 NGINX_DIR=/tmp/splayer-nginx
 mkdir -p "$NGINX_DIR/client_body" "$NGINX_DIR/proxy" "$NGINX_DIR/fastcgi" "$NGINX_DIR/uwsgi" "$NGINX_DIR/scgi"
 
-sed "s/listen[[:space:]]\+[0-9]\+;/listen       ${LISTEN_PORT};/; s/listen[[:space:]]\+\[::\]:[0-9]\+;/listen  [::]:${LISTEN_PORT};/" \
+sed "s/listen[[:space:]]\+[0-9]\+;/listen       ${LISTEN_PORT};/; s/listen[[:space:]]\+\[::\]:[0-9]\+;/listen  [::]:${LISTEN_PORT};/; s|/etc/nginx/conf.d/auth-gate.inc|/tmp/auth-gate.inc|" \
   /etc/nginx/conf.d/default.conf > "$NGINX_DIR/server.conf"
 
 cat > "$NGINX_DIR/nginx.conf" <<EOF
