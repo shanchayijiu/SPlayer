@@ -37,7 +37,7 @@ fi
 # 数据放 /data/magpie 持久化；程序可用 /data/magpie/magpie 覆盖镜像内版本，
 # 更新 Magpie 只换该文件后 supervisorctl restart magpie，不重建容器。
 MAGPIE_ENABLED=0
-if [ -n "${MAGPIE_UPSTREAM_KEY:-}" ]; then
+if [ -n "${MAGPIE_UPSTREAM_KEY:-}" ] || [ -n "${MAGPIE_WEB_KEY:-}" ]; then
   MAGPIE_ENABLED=1
   MAGPIE_DIR="${MAGPIE_DIR:-/data/magpie}"
   mkdir -p "$MAGPIE_DIR/home" "$MAGPIE_DIR/config" "$MAGPIE_DIR/cache" "$MAGPIE_DIR/data" "$MAGPIE_DIR/state"
@@ -49,7 +49,7 @@ if [ -n "${MAGPIE_UPSTREAM_KEY:-}" ]; then
   MAGPIE_BIN=/usr/local/bin/magpie
   [ -x "$MAGPIE_DIR/magpie" ] && MAGPIE_BIN="$MAGPIE_DIR/magpie"
   echo "[entrypoint] Magpie enabled on port 3425 (bin: $MAGPIE_BIN)"
-  if [ ! -f "$MAGPIE_DIR/data/providers.json" ]; then
+  if [ -n "${MAGPIE_UPSTREAM_KEY:-}" ] && [ ! -f "$MAGPIE_DIR/data/providers.json" ]; then
     echo "[entrypoint] Magpie first init: provider ${MAGPIE_UPSTREAM_URL:-https://api.tsu0.com/v1}"
     "$MAGPIE_BIN" provider add hubupstream \
       "url=${MAGPIE_UPSTREAM_URL:-https://api.tsu0.com/v1}" \
@@ -63,7 +63,7 @@ if [ -n "${MAGPIE_UPSTREAM_KEY:-}" ]; then
   fi
   unset MAGPIE_UPSTREAM_KEY
 else
-  echo "[entrypoint] Magpie disabled (MAGPIE_UPSTREAM_KEY is empty)"
+  echo "[entrypoint] Magpie disabled (MAGPIE_UPSTREAM_KEY and MAGPIE_WEB_KEY empty)"
 fi
 
 # Best-effort hosts pinning; non-root on Altare cannot write /etc/hosts.
@@ -177,11 +177,12 @@ EOF
 fi
 
 if [ "$MAGPIE_ENABLED" = "1" ]; then
+  export MAGPIE_WEB_KEY="${MAGPIE_WEB_KEY:-}"
   cat >> "$SUP_DIR/supervisord.conf" <<EOF
 
 [program:magpie]
-command=$MAGPIE_BIN serve
-environment=MAGPIE_ADDR="0.0.0.0:3425",GOMEMLIMIT="512MiB"
+command=$MAGPIE_BIN serve --web=127.0.0.1:3430
+environment=MAGPIE_ADDR="0.0.0.0:3425",GOMEMLIMIT="512MiB",MAGPIE_WEB_KEY="%(ENV_MAGPIE_WEB_KEY)s",MAGPIE_WEB_URL="https://hub.831260.xyz/"
 autostart=true
 autorestart=true
 startsecs=3
