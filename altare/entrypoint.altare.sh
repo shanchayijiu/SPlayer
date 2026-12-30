@@ -216,7 +216,7 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:tailscale-up]
-command=sh -c "sleep 3; exec tailscale --socket=/tmp/tailscaled.sock up --hostname=altare --operator=altare --ssh --accept-dns=false"
+command=sh -c "sleep 3; echo TSUP-DIAG $(id); ls -l /tmp/tailscaled.sock; ps aux | grep -E 'tailscale|supervisord' | grep -v grep; exec tailscale --socket=/tmp/tailscaled.sock up --hostname=altare --operator=altare --ssh --accept-dns=false"
 autostart=true
 autorestart=false
 startsecs=0
