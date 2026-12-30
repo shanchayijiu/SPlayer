@@ -195,6 +195,7 @@ EOF
 fi
 
 # ---- Tailscale + SSH（内网控制入口，状态存 /data）----
+echo "[entrypoint] tailscale diag: $(id) home=$HOME"
 mkdir -p /data/tailscale /data/ssh /data/home/.ssh
 chmod 700 /data/home/.ssh 2>/dev/null || true
 if [ -n "${SSH_AUTHORIZED_KEY:-}" ]; then
