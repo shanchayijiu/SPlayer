@@ -197,6 +197,7 @@ fi
 # ---- Tailscale + SSH（内网控制入口，状态存 /data）----
 echo "[entrypoint] tailscale diag: $(id) home=$HOME"
 mkdir -p /data/tailscale /data/ssh /data/home/.ssh
+chown -R altare:altare /data/tailscale /data/home 2>/dev/null || true
 chmod 700 /data/home/.ssh 2>/dev/null || true
 if [ -n "${SSH_AUTHORIZED_KEY:-}" ]; then
   grep -qxF "$SSH_AUTHORIZED_KEY" /data/home/.ssh/authorized_keys 2>/dev/null || echo "$SSH_AUTHORIZED_KEY" >> /data/home/.ssh/authorized_keys
@@ -206,6 +207,7 @@ fi
 cat >> "$SUP_DIR/supervisord.conf" <<EOF
 
 [program:tailscaled]
+user=altare
 command=tailscaled --tun=userspace-networking --state=/data/tailscale/tailscaled.state --socket=/tmp/tailscaled.sock --socks5-server=127.0.0.1:1055
 autostart=true
 autorestart=true
@@ -216,7 +218,8 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:tailscale-up]
-command=sh -c "sleep 3; echo TSUP-DIAG $(id); ls -l /tmp/tailscaled.sock; ps aux | grep -E 'tailscale|supervisord' | grep -v grep; exec tailscale --socket=/tmp/tailscaled.sock up --hostname=altare --operator=altare --ssh --accept-dns=false"
+user=altare
+command=sh -c "sleep 3; exec tailscale --socket=/tmp/tailscaled.sock up --hostname=altare --operator=altare --ssh --accept-dns=false"
 autostart=true
 autorestart=false
 startsecs=0
