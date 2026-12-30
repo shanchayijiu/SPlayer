@@ -194,5 +194,46 @@ stderr_logfile_maxbytes=0
 EOF
 fi
 
+# ---- Tailscale + SSH（内网控制入口，状态存 /data）----
+mkdir -p /data/tailscale /data/ssh /data/home/.ssh
+chmod 700 /data/home/.ssh 2>/dev/null || true
+if [ -n "${SSH_AUTHORIZED_KEY:-}" ]; then
+  grep -qxF "$SSH_AUTHORIZED_KEY" /data/home/.ssh/authorized_keys 2>/dev/null || echo "$SSH_AUTHORIZED_KEY" >> /data/home/.ssh/authorized_keys
+  chmod 600 /data/home/.ssh/authorized_keys 2>/dev/null || true
+fi
+[ -f /data/ssh/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /data/ssh/dropbear_ed25519_host_key >/dev/null 2>&1 || true
+cat >> "$SUP_DIR/supervisord.conf" <<EOF
+
+[program:tailscaled]
+command=tailscaled --tun=userspace-networking --state=/data/tailscale/tailscaled.state --socket=/tmp/tailscaled.sock --socks5-server=127.0.0.1:1055
+autostart=true
+autorestart=true
+startsecs=3
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:tailscale-up]
+command=sh -c "sleep 3; exec tailscale --socket=/tmp/tailscaled.sock up --hostname=altare --ssh --accept-dns=false"
+autostart=true
+autorestart=false
+startsecs=0
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:dropbear]
+command=dropbear -F -E -p 127.0.0.1:2222 -r /data/ssh/dropbear_ed25519_host_key -s -g
+autostart=true
+autorestart=true
+startsecs=2
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+EOF
+
 echo "[entrypoint] Starting supervisord (nginx + services)..."
 exec supervisord -c "$SUP_DIR/supervisord.conf"

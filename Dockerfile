@@ -55,7 +55,7 @@ COPY --from=builder /app/electron/server/unblock/kwDES.js /electron/server/unblo
 COPY --from=builder /app/patches/@neteasecloudmusicapienhanced__api@4.34.3.patch /tmp/ncm.patch
 
 # Install Node runtime and backend services
-RUN apk add --no-cache npm python3 chromaprint patch supervisor \
+RUN apk add --no-cache npm python3 chromaprint patch supervisor tailscale dropbear \
     && npm install -g @unblockneteasemusic/server @neteasecloudmusicapienhanced/api@4.34.3 \
     && NCM_DIR="$(npm root -g)/@neteasecloudmusicapienhanced/api" \
     && UNM_DIR="$(npm root -g)/@unblockneteasemusic/server" \
@@ -66,6 +66,9 @@ RUN apk add --no-cache npm python3 chromaprint patch supervisor \
     && rm -f /tmp/ncm.patch /tmp/ncm-request-override.js \
     && sed -i 's/\r$//' /docker-entrypoint.sh \
     && chmod +x /docker-entrypoint.sh
+
+# SSH 登录用户（Tailscale SSH / dropbear 用，home 在 /data 持久卷）
+RUN adduser -D -u 1000 -h /data/home -s /bin/sh altare 2>/dev/null || true
 
 # Register custom splayer provider to UNM (kept for compatibility)
 RUN UNM_DIR=$(npm root -g)/@unblockneteasemusic/server \
