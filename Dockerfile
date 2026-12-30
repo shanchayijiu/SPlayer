@@ -55,7 +55,7 @@ COPY --from=builder /app/electron/server/unblock/kwDES.js /electron/server/unblo
 COPY --from=builder /app/patches/@neteasecloudmusicapienhanced__api@4.34.3.patch /tmp/ncm.patch
 
 # Install Node runtime and backend services
-RUN apk add --no-cache npm python3 chromaprint patch \
+RUN apk add --no-cache npm python3 chromaprint patch supervisor \
     && npm install -g @unblockneteasemusic/server @neteasecloudmusicapienhanced/api@4.34.3 \
     && NCM_DIR="$(npm root -g)/@neteasecloudmusicapienhanced/api" \
     && UNM_DIR="$(npm root -g)/@unblockneteasemusic/server" \
